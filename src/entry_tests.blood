@@ -1,0 +1,66 @@
+namespace jibiki
+
+/// Entry bytes from hex, spaces ignored.
+fn hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = try { out.push_hex_decoded(s.replace(" ", ""))? } catch { _ => 0 }
+    out
+}
+
+test "an entry stops where the next one starts" {
+    let j = Jis.new()
+    // Headword 漢字, a line break, 字 as the meaning, then the next headword.
+    let e = parse_entry(j, hex("1f090001 1f410160 34413b7a 1f61 1f0a 1f090002 3b7a 1f0a 1f090001 1f410160 3441"))
+    assert e.lines.len() == 2
+    assert e.lines[0].spans[0].text == "漢字" && e.lines[0].spans[0].look is .Head
+    assert e.lines[1].spans[0].text == "字" && e.lines[1].indent == 2
+    assert e.plain() == "漢字\n字"
+}
+
+test "links, custom characters and half width" {
+    let j = Jis.new()
+    let e = parse_entry(j, hex("1f04 2341 a121 1f05 b55f 1f42 3441 1f62 000000020010 1f03 3b7a"))
+    assert e.lines[0].spans[0].text == "A"
+    assert e.lines[0].spans[1].gaiji == 0xa121 | HALF && e.lines[0].spans[2].gaiji == 0xb55f
+    assert e.lines[0].spans[3].text == "漢" && e.lines[0].spans[3].link == 2048 + 10
+    assert !e.plain().contains("字")
+}
+
+test "damaged text ends quietly" {
+    let j = Jis.new()
+    assert parse_entry(j, []).lines.len() == 0
+    assert parse_entry(j, hex("1f")).lines.len() == 0
+    assert parse_entry(j, hex("1f3c 0000")).lines.len() == 0
+    assert parse_entry(j, hex("3441 1f4a 00")).lines.len() == 1
+}
+
+test "custom characters sit on 1024 byte pages" {
+    // 16 dots: 32 to a page. 48 dots: only 3 fit, the rest of the page is padding.
+    assert glyph_at(31, 32) == 2048 + 31 * 32 && glyph_at(32, 32) == 3072
+    assert glyph_at(2, 288) == 2048 + 576 && glyph_at(3, 288) == 3072
+}
+
+test "an idiom ends at the next headword even though its keyword code differs" {
+    let j = Jis.new()
+    let e = parse_entry(j, hex("1f090001 1f410800 3441 1f61 1f0a 1f090002 3b7a 1f0a 1f090001 1f410160 3b7a"))
+    assert e.lines.len() == 2
+    // A second keyword on the same line is still the same entry.
+    let e = parse_entry(j, hex("1f090001 1f410800 3441 1f410160 3b7a 1f03"))
+    assert e.plain() == "漢字"
+}
+
+test "copying a word leaves the dictionary's marks behind" {
+    assert word_of("はし・る【走る・奔る】") == "走る"
+    assert word_of("かん‐じ【漢字】") == "漢字"
+    assert word_of("はし{箸}") == "箸"
+    assert word_of("かん [0] ") == "かん"
+    assert word_of("た・べる") == "たべる"
+    assert word_of("ガイド・ブック") == "ガイド・ブック"
+    assert word_of("light-hearted person") == "light-hearted person"
+    assert word_of("") == ""
+}
+
+test "kana in brackets belongs to the word, other brackets do not" {
+    assert word_of("かか・る [2] 【掛(か)る・懸(か)る】 （動ラ五）") == "掛かる"
+    assert word_of("たこ【凧(タコ)】") == "凧" && word_of("あ【会(う】") == "会"
+}

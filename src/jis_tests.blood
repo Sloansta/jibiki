@@ -1,0 +1,27 @@
+namespace jibiki
+
+fn key_text(j: Jis, s: str) -> str {
+    let out = ""
+    for c in kana_key(j.written_key(s)) { out.push_scalar(j.char(c.to_u64())) }
+    out
+}
+
+test "characters survive the round trip" {
+    let j = Jis.new()
+    assert j.char(0x3441) == 0x6f22
+    assert j.written_key("漢字")[0] == 0x3441
+    assert j.written_key("abc")[0] == 0x2341
+    assert j.written_key("😀").len() == 0
+    assert j.char(0) == 0 && j.char(0x7e7e) == 0
+}
+
+test "kana keys match how the index files words" {
+    let j = Jis.new()
+    assert key_text(j, "がっこう") == "かつこう"
+    assert key_text(j, "アーカイブ") == "ああかいふ"
+    assert key_text(j, "ピョートル") == "ひよおとる"
+    assert key_text(j, "ぢづでど") == "ちつてと"
+    assert key_text(j, "ぶぷぼポ") == "ふふほほ"
+    assert key_text(j, "ゎャュョ") == "わやゆよ"
+    assert key_text(j, "ちゃー") == "ちやあ"
+}

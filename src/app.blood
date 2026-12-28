@@ -1,0 +1,371 @@
+/// The app's state and what each click or key does to it.
+namespace jibiki
+
+pub enum Place { Word { text: str }, Reference { book: u64, to: u64, title: str }, Browse { book: u64, kana: str, at: Spot } }
+
+/// Jobs that touch files, the clipboard or the window. The main loop does them after each turn.
+pub enum Job {
+    Go { place: Place }
+    Copy { text: str }
+    Play { shown: u64, sound: u64 }
+    AskFolder
+    AddFolder { path: str }
+    Rescan
+    /// Answers the question about a folder's dictionaries.
+    Accept
+    Save
+    Paste
+    Clipboard
+}
+
+pub enum Msg {
+    Typed { change: ui.FieldChange }
+    PathTyped { change: ui.FieldChange }
+    Submit
+    Choose { word: str }
+    Step { down: bool }
+    Escape
+    Back
+    Focus
+    Page { down: bool }
+    Vertical { on: bool }
+    Watch
+    Setup { open: bool }
+    AskFolder
+    AddPath
+    RemoveFolder { ix: u64 }
+    Accept
+    Decline
+    Carry { book: u64, to: u64 }
+    Move { book: u64, to: u64 }
+    Dark
+    Press { shown: u64, x: f32, y: f32, clicks: u32, shift: bool }
+    Pull { x: f32, y: f32 }
+    Release
+    /// The same for the search bar. `wide` is the room its text has.
+    Grab { x: f32, wide: f32, clicks: u32, shift: bool }
+    Haul { x: f32 }
+    Point { at: Option<Hover> }
+    /// A tab of the thumb index was pressed.
+    Thumb { row: u64 }
+    Leaf { kana: str }
+    Turn { on: bool }
+    /// Opens the entry's dictionary at that word, to see what stands around it.
+    Nearby { shown: u64 }
+    CopyPick
+    LookPick
+    Paste
+    Only { book: Option<u64> }
+    Follow { shown: u64, to: u64 }
+    CopyWord { shown: u64 }
+    CopyEntry { shown: u64 }
+    Play { shown: u64, sound: u64 }
+    Tick
+}
+
+/// A folder that was picked, waiting for a yes or no.
+pub struct Offer { path: str, titles: Vec<str>, have: u64 }
+
+pub struct App {
+    jis: Jis
+    words: Vec<u8>
+    settings: Settings
+    books: Vec<Book> = []
+    problems: Vec<str> = []
+    field: ui.TextField = ui.TextField {}
+    path: ui.TextField = ui.TextField {}
+    tips: Vec<Suggestion> = []
+    picked: Option<u64> = .None
+    found: Found = Found {}
+    here: Option<Place> = .None
+    trail: Vec<Place> = []
+    only: Option<u64> = .None
+    setup: bool = false
+    waiting: bool = false
+    toast: str = ""
+    toast_ticks: u64 = 0
+    jobs: Vec<Job> = []
+    images: Map<u64, ui.ImageId>
+    /// Which look the loaded pictures were drawn for; `STALE` makes them load again.
+    images_for: u64 = 0
+    /// Goes up when pages keep their layout but must be painted again.
+    paint: u64 = 0
+    offer: Option<Offer> = .None
+    /// The dictionary being dragged, and where it would land.
+    carry: Option<(u64, u64)> = .None
+    hover: Option<Hover> = .None
+    pick: Option<Pick> = .None
+    pulling: bool = false
+    /// Whether the keyboard is in a text field, which then handles pasting itself.
+    typing: bool = true
+    /// Goes up whenever the pages have to be set again.
+    rev: u64 = 0
+    set_for: u64 = 0
+    set_width: f32 = 0.0
+    set_tier: f32 = 0.0
+    /// Pages to scroll by on the next turn, and where the page stood after the last one.
+    page_by: f32 = 0.0
+    scroll: f32 = 0.0
+    scroll_page: u64 = 0
+    /// Whether the mouse is over a text field.
+    over_field: bool = false
+    /// The word the page is open at, for the running head and the thumb index.
+    head_kana: str = ""
+    head_word: str = ""
+    /// While leafing through a dictionary: where the pages before and after this one start.
+    turn_back: Option<Spot> = .None
+    turn_on: Option<Spot> = .None
+    /// The search bar's text with a square per character, for selecting in it.
+    line: Page = Page {}
+    /// While text in the search bar is being dragged over: how far it had slid when that began.
+    hauling: Option<f32> = .None
+    /// Whether a Japanese keyboard is halfway through a word. The toolkit handles the mouse then.
+    composing: bool = false
+}
+
+pub const STALE: u64 = 99
+
+const SEARCH: str = "search"
+
+pub fn App.say(mut s: App, text: str) {
+    s.toast = text.clone()
+    s.toast_ticks = 10
+}
+
+fn App.go(mut s: App, move place: Place) {
+    s.tips = []
+    s.picked = .None
+    s.setup = false
+    s.pick = .None
+    s.hover = .None
+    if std.mem.take(mut s.here) is .Some(old) { s.trail.push(move old) }
+    s.jobs.push(Job.Go { place: move place })
+}
+
+/// Works out which word the page is open at. A spelling like 心 has several readings, so this takes
+/// the one most dictionaries agree on, and asks the word list only when none of them has kana.
+fn App.open_at(mut s: App, asked: str) {
+    s.head_kana = ""
+    s.head_word = ""
+    if s.found.shown.len() == 0 { return }
+    let names = s.found.shown.map({ x => x.entry.kana() })
+    let best: u64 = 0
+    let most: u64 = 0
+    for i in 0..names.len() {
+        if names[i] == "" { continue }
+        let n: u64 = 0
+        // Results are in dictionary order, so each dictionary only counts the first time.
+        let last: Option<u64> = .None
+        for k in 0..names.len() {
+            let book = s.found.shown[k].book
+            if names[k] == names[i] && last != .Some(book) { n += 1; last = .Some(book) }
+        }
+        if n > most { most = n; best = i }
+    }
+    s.head_word = s.found.shown[best].entry.word()
+    s.head_kana = names[best].clone()
+    if most > 0 { return }
+    for t in suggest(s.words, asked, 1) { if t.word == asked { s.head_kana = t.reading.clone() } }
+}
+
+/// The selected text, if there is any.
+pub fn App.picked_text(s: App) -> str {
+    let .Some(p) = s.pick else { return "" }
+    if !s.shown_at(p.shown) { return "" }
+    s.found.shown[p.shown].page.slice(p.low(), p.high()).clone()
+}
+
+/// Moves a dictionary to another place in the order, and what is on screen along with it.
+fn App.move_book(mut s: App, from: u64, to: u64) {
+    if from >= s.books.len() || to >= s.books.len() || from == to { return }
+    let .Some(book) = s.books.try_remove(from) else { return }
+    let _ = try s.books.insert(to, move book)
+    for i in 0..s.found.shown.len() { s.found.shown[i].book = moved(s.found.shown[i].book, from, to) }
+    s.found.shown.sort_by_key({ x => x.book })
+    if s.only is .Some(o) { s.only = .Some(moved(o, from, to)) }
+    let trail: Vec<Place> = []
+    for p in s.trail { trail.push(p.after_move(from, to)) }
+    s.trail = move trail
+    if s.here is .Some(p) { s.here = .Some(p.after_move(from, to)) }
+    s.settings.order = s.books.map({ b => b.title.clone() })
+    s.pick = .None
+    s.hover = .None
+    s.images_for = STALE
+    s.jobs.push(.Save)
+}
+
+fn Place.after_move(p: Place, from: u64, to: u64) -> Place {
+    match p {
+        .Reference { book, to: at, title } => Place.Reference { book: moved(book, from, to), to: at, title: title.clone() }
+        .Word { text } => Place.Word { text: text.clone() }
+        .Browse { book, kana, at } => Place.Browse { book: moved(book, from, to), kana: kana.clone(), at }
+    }
+}
+
+/// Whether another copy can be taken from this entry.
+fn App.shown_at(s: App, ix: u64) -> bool { ix < s.found.shown.len() }
+
+pub fn on(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Typed { change } => {
+            let before = s.field.value.clone()
+            let _ = s.field.apply_change(change)
+            s.pick = .None
+            if s.field.value != before {
+                s.picked = .None
+                s.tips = if s.field.value.trim() == "" { [] } else { suggest(s.words, s.field.value, 8) }
+            }
+        }
+        .PathTyped { change } => { let _ = s.path.apply_change(change) }
+        .Submit => {
+            if s.setup || s.books.len() == 0 {
+                if s.path.value.trim() != "" { cmds.send(.AddPath) }
+                return
+            }
+            let word = s.field.value.trim()
+            if s.picked is .Some(ix) { if ix < s.tips.len() { word = s.tips[ix].word.clone() } }
+            if word != "" { cmds.send(Msg.Choose { word }) }
+        }
+        .Choose { word } => {
+            s.field.set(word)
+            s.go(Place.Word { text: word })
+        }
+        .Step { down } => {
+            let n = s.tips.len()
+            if n == 0 { return }
+            s.picked = match s.picked {
+                .None => .Some(if down { 0 } else { n - 1 })
+                .Some(i) => if down { if i + 1 < n { .Some(i + 1) } else { .None } } else { if i > 0 { .Some(i - 1) } else { .None } }
+            }
+        }
+        .Escape => {
+            if s.tips.len() > 0 { s.tips = []; s.picked = .None }
+            else if s.pick is .Some(_) { s.pick = .None }
+            else if s.setup && s.books.len() > 0 { s.setup = false }
+            else { s.field.select_all(); cmds.send(.Focus) }
+        }
+        .Back => {
+            if (try { s.trail.pop()? }).ok() is .Some(place) {
+                s.here = .None
+                s.tips = []
+                if place is .Word { text } { s.field.set(text) }
+                if place is .Browse { .. } { s.field.set("") }
+                s.jobs.push(Job.Go { place: move place })
+            }
+        }
+        .Focus => cmds.focus(ui.key("root").child("page").child("top").child(SEARCH))
+        .Page { down } => s.page_by += if down { 1.0 } else { -1.0 }
+        .Vertical { on } => { s.settings.vertical = on; s.rev += 1; s.jobs.push(.Save) }
+        .Watch => {
+            s.settings.watch = !s.settings.watch
+            s.say(if s.settings.watch { "Copied words will be looked up as you read" } else { "Clipboard lookup is off" })
+            s.jobs.push(.Save)
+        }
+        .Setup { open } => { s.setup = open; s.tips = [] }
+        .AskFolder => s.jobs.push(.AskFolder)
+        .AddPath => {
+            let path = s.path.value.trim()
+            if path != "" { s.jobs.push(Job.AddFolder { path }) }
+        }
+        .RemoveFolder { ix } => {
+            if ix < s.settings.folders.len() {
+                let _ = try s.settings.folders.remove(ix)
+                s.jobs.push(.Rescan)
+                s.jobs.push(.Save)
+            }
+        }
+        .Accept => s.jobs.push(.Accept)
+        .Decline => s.offer = .None
+        .Carry { book, to } => s.carry = .Some((book, to))
+        .Move { book, to } => { s.carry = .None; s.move_book(book, to) }
+        .Dark => { s.settings.dark = !s.settings.dark; s.jobs.push(.Save) }
+        .Point { at } => s.hover = at
+        .Press { shown, x, y, clicks, shift } => {
+            if !s.shown_at(shown) { return }
+            let page = s.found.shown[shown].page
+            let vertical = s.settings.vertical
+            let gap = page.gap_at(x, y, vertical)
+            s.tips = []
+            s.pulling = clicks == 1
+            if clicks == 1 {
+                let from = if shift && s.pick is .Some(p) && p.shown == shown { p.from } else { gap }
+                s.pick = .Some(Pick { shown, from, to: gap })
+                return
+            }
+            let .Some(i) = page.cell_at(x, y, vertical) else { return }
+            let (from, to) = if clicks == 2 { page.word_around(s.words, i) } else { page.line_around(i) }
+            s.pick = .Some(Pick { shown, from, to })
+        }
+        .Pull { x, y } => {
+            if !s.pulling { return }
+            let .Some(p) = s.pick else { return }
+            if !s.shown_at(p.shown) { return }
+            let to = s.found.shown[p.shown].page.gap_at(x, y, s.settings.vertical)
+            s.pick = .Some(Pick { shown: p.shown, from: p.from, to })
+        }
+        .Grab { x, wide, clicks, shift } => {
+            s.tips = []
+            s.pick = .None
+            if s.line.text != s.field.value { return }
+            let slid = if s.typing { s.line.slide(s.field.selection.caret, wide) } else { 0.0 }
+            let gap = s.line.gap_at(x + slid, 0.0, false)
+            if clicks == 1 {
+                s.hauling = .Some(slid)
+                let to = s.line.byte_at(gap)
+                s.field.select(if shift { s.field.selection.anchor } else { to }, to)
+                return
+            }
+            let .Some(i) = s.line.cell_at(x + slid, 0.0, false) else { return }
+            let (from, to) = if clicks == 2 { s.line.word_around(s.words, i) } else { s.line.line_around(i) }
+            s.field.select(s.line.byte_at(from), s.line.byte_at(to))
+        }
+        .Haul { x } => {
+            let .Some(slid) = s.hauling else { return }
+            if s.line.text != s.field.value { return }
+            s.field.select(s.field.selection.anchor, s.line.byte_at(s.line.gap_at(x + slid, 0.0, false)))
+        }
+        .Release => {
+            s.pulling = false
+            s.hauling = .None
+            if s.pick is .Some(p) && p.from == p.to {
+                // A plain click: follow the reference under it, if there is one.
+                s.pick = .None
+                if s.hover is .Some(h) && h.link > 0 { cmds.send(Msg.Follow { shown: h.shown, to: h.link }) }
+            }
+        }
+        .Thumb { row } => {
+            let now = first_kana(s.jis, s.open_kana())
+            s.leaf_to(.None, thumb_kana(row, now), Spot {})
+        }
+        .Leaf { kana } => s.leaf_to(.None, kana, Spot {})
+        .Turn { on } => s.turn(on)
+        .Nearby { shown } => {
+            if !s.shown_at(shown) { return }
+            let kana = s.found.shown[shown].entry.kana()
+            if kana != "" { s.leaf_to(.Some(s.found.shown[shown].book), kana, Spot {}) }
+        }
+        .CopyPick => { let text = s.picked_text(); if text != "" { s.jobs.push(Job.Copy { text }) } }
+        .LookPick => { let text = s.picked_text(); if text != "" { cmds.send(Msg.Choose { word: text }) } }
+        .Paste => s.jobs.push(.Paste)
+        .Only { book } => {
+            if s.open_book() is .None { s.only = book; return }
+            // While leafing, another dictionary opens at the same place, and all of them means looking the word up.
+            let kana = s.open_kana()
+            if book is .Some(_) { s.leaf_to(book, kana, Spot {}) } else { cmds.send(Msg.Choose { word: kana }) }
+        }
+        .Follow { shown, to } => {
+            if s.shown_at(shown) {
+                let book = s.found.shown[shown].book
+                s.go(Place.Reference { book, to, title: "" })
+            }
+        }
+        .CopyWord { shown } => if s.shown_at(shown) { s.jobs.push(Job.Copy { text: s.found.shown[shown].entry.word() }) }
+        .CopyEntry { shown } => if s.shown_at(shown) { s.jobs.push(Job.Copy { text: s.found.shown[shown].entry.plain() }) }
+        .Play { shown, sound } => s.jobs.push(Job.Play { shown, sound })
+        .Tick => {
+            if s.toast_ticks > 0 { s.toast_ticks -= 1; if s.toast_ticks == 0 { s.toast = "" } }
+            if s.settings.watch || s.waiting { s.jobs.push(.Clipboard) }
+        }
+    }
+}
+

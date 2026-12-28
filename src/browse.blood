@@ -1,0 +1,190 @@
+/// Leafing through one dictionary in its own order, starting from any kana.
+namespace jibiki
+
+/// A place in a kana index: an index page and a word on it. Page 0 means not looked up yet.
+@derive(Copy, Eq)
+pub struct Spot { page: u64 = 0, n: u64 = 0 }
+
+/// A page of entries, the kana its first word is filed under, and where the pages before and after it start.
+pub struct Leaf { found: Found = Found {}, kana: str = "", at: Spot = Spot {}, back: Option<Spot> = .None, on: Option<Spot> = .None }
+
+const PER_LEAF: u64 = 10
+
+fn read_index_page(b: Book, fd: std.os.Fd, page: u64) -> Vec<u8> needs { std.sys.Fs } fails { BadBook } {
+    b.source.read(fd, (page - 1) * PAGE, PAGE)?
+}
+
+fn is_leaf(raw: [u8]) -> bool { raw.len() == PAGE && raw[0] & 0x80 != 0 }
+
+/// The first word filed at or after `key`.
+fn spot_of(b: Book, fd: std.os.Fd, key: Vec<u16>) -> Option<Spot> needs { std.sys.Fs } fails { BadBook } {
+    let page = leaf_page(b, fd, b.kana, key)?
+    if page == 0 { return .None }
+    let group: Vec<u16> = []
+    for _ in 0..64 {
+        let raw = read_index_page(b, fd, page)?
+        if !is_leaf(raw) { return .None }
+        let words = read_leaf(raw, mut group)
+        for n in 0..words.len() { if !(compare(words[n].filed, key) is .Less) { return .Some(Spot { page, n }) } }
+        if raw[0] & 0x20 != 0 { return .None }
+        page += 1
+    }
+    .None
+}
+
+/// Where the page of entries before `at` starts.
+fn spot_before(b: Book, fd: std.os.Fd, at: Spot) -> Option<Spot> needs { std.sys.Fs } fails { BadBook } {
+    let seen: Vec<u64> = []
+    let first: Option<Spot> = .None
+    let page = at.page
+    for step in 0..64 {
+        let raw = read_index_page(b, fd, page)?
+        if !is_leaf(raw) { break }
+        let group: Vec<u16> = []
+        let words = read_leaf(raw, mut group)
+        let n = if step == 0 { std.num.min(at.n, words.len()) } else { words.len() }
+        while n > 0 {
+            n -= 1
+            let to = words[n].hit.text
+            if !seen.contains(to) {
+                if seen.len() == PER_LEAF { return first }
+                seen.push(to)
+            }
+            first = .Some(Spot { page, n })
+        }
+        if raw[0] & 0x40 != 0 || page <= 1 { break }
+        page -= 1
+    }
+    first
+}
+
+/// Reads the page of entries at `at`, or at `kana` when no exact place is known yet.
+pub fn browse(books: Vec<Book>, j: Jis, book: u64, kana: str, at: Spot) -> Leaf needs { std.sys.Fs } {
+    let out = Leaf {}
+    if book >= books.len() { return out }
+    let b = books[book]
+    try {
+        let fd = open_file(b.source.path)?
+        defer std.sys.Fs.close_quiet(move fd)
+        out.at = at
+        if at.page == 0 {
+            let .Some(found) = spot_of(b, fd, kana_key(j.written_key(kana)))? else {
+                out.found.note = "${b.title} has nothing from $kana on."
+                return out
+            }
+            out.at = found
+        }
+        out.back = spot_before(b, fd, out.at)?
+        let seen: Vec<u64> = []
+        let page = out.at.page
+        let from = out.at.n
+        for _ in 0..64 {
+            let raw = read_index_page(b, fd, page)?
+            if !is_leaf(raw) { return out }
+            let group: Vec<u16> = []
+            let words = read_leaf(raw, mut group)
+            for n in from..words.len() {
+                let to = words[n].hit.text
+                if seen.contains(to) { continue }
+                if seen.len() == PER_LEAF { out.on = .Some(Spot { page, n }); return out }
+                if seen.len() == 0 { for code in words[n].filed { let c = j.char(code.to_u64()); if is_kana(c) { out.kana.push_scalar(c) } } }
+                seen.push(to)
+                let entry = b.entry(fd, j, to)?
+                if entry.lines.len() > 0 { out.found.shown.push(Shown { book, entry: move entry }) }
+            }
+            if raw[0] & 0x20 != 0 { return out }
+            page += 1
+            from = 0
+        }
+    } catch { BadBook { why } => out.found.problems.push("${b.title}: $why") }
+    out
+}
+
+/// The dictionary being leafed through, if that is what the page shows.
+pub fn App.open_book(s: App) -> Option<u64> {
+    if s.here is .Some(p) { if p is .Browse { book, .. } { return .Some(book) } }
+    .None
+}
+
+/// The kana the open page starts at.
+pub fn App.open_kana(s: App) -> str {
+    if s.here is .Some(p) { if p is .Browse { kana, .. } { return kana.clone() } }
+    ""
+}
+
+/// Opens a dictionary at a kana. Moving on from a page that was already being leafed through takes
+/// its place, so Back leads out of the book and not through every page turned.
+pub fn App.leaf_to(mut s: App, book: Option<u64>, kana: str, at: Spot) {
+    let open = s.open_book()
+    let pick = if book is .Some(_) { book } else if open is .Some(_) { open } else { s.only }
+    let to: Option<u64> = .None
+    if pick is .Some(p) {
+        if p < s.books.len() && s.books[p].kana > 0 { to = .Some(p) }
+        else if book is .Some(_) { s.say("That dictionary can't be leafed through by kana"); return }
+    }
+    for i in 0..s.books.len() { if to is .None && s.books[i].kana > 0 { to = .Some(i) } }
+    let .Some(b) = to else { s.say("None of your dictionaries can be leafed through by kana"); return }
+    if s.open_book() is .Some(_) { s.here = .None }
+    s.field.set("")
+    s.go(Place.Browse { book: b, kana: kana.clone(), at })
+}
+
+/// Turns the page. Does nothing at either end of the book.
+pub fn App.turn(mut s: App, on: bool) {
+    let .Some(at) = (if on { s.turn_on } else { s.turn_back }) else { return }
+    let kana = s.open_kana()
+    let book = s.open_book()
+    if book is .Some(_) { s.leaf_to(book, kana, at) }
+}
+
+/// Puts a page of entries on screen and works out the running head from its first and last word.
+pub fn App.show_leaf(mut s: App, move leaf: Leaf, book: u64, asked: str) {
+    s.head_kana = ""
+    s.head_word = ""
+    for x in leaf.found.shown {
+        let kana = x.entry.kana()
+        if kana == "" { continue }
+        if s.head_kana == "" { s.head_kana = kana.clone() }
+        s.head_word = move kana
+    }
+    if s.head_kana == "" { s.head_kana = if leaf.kana != "" { leaf.kana.clone() } else { asked.clone() } }
+    s.turn_back = leaf.back
+    s.turn_on = leaf.on
+    s.here = .Some(Place.Browse { book, kana: s.head_kana.clone(), at: leaf.at })
+    s.found = move leaf.found
+}
+
+/// The first kana of a word the way the index files it: が under か, っ under つ.
+pub fn first_kana(j: Jis, word: str) -> str {
+    let key = kana_key(j.written_key(word))
+    let out = ""
+    if key.len() > 0 { out.push_scalar(j.char(key[0].to_u64())) }
+    out
+}
+
+/// Kana to jump to: the rest of this row, then the word's second kana.
+pub fn kana_strip(mut v: ui.View<Msg>, c: Paint, s: App) {
+    let first = first_kana(s.jis, s.head_kana)
+    let .Some(row) = thumb_of(first) else { return }
+    v.row("firsts", ui.Box { h: .Fixed(32.0), gap: 2.0, align: .Center }) { mut v =>
+        for i in 0..row_len(row) {
+            let kana = row_kana(row, i)
+            kana_button(mut v, c, "f$i", kana, kana == first)
+        }
+    }
+    v.row("seconds", ui.Box { h: .Fixed(32.0), gap: 2.0, align: .Center }) { mut v =>
+        for i in 0..11 {
+            let kana = "$first${if i < 10 { row_kana(i, 0) } else { "ん" }}"
+            kana_button(mut v, c, "s$i", kana, false)
+        }
+    }
+}
+
+fn kana_button(mut v: ui.View<Msg>, c: Paint, key: str, kana: str, on: bool) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(0.0, 4.0), radius: 3.0, font: ui.Font.aligned(15.0, if on { GOTHIC_BOLD } else { GOTHIC }, .Center)
+        color: .Some(if on { c.paper } else { c.ink }), bg: .Some(if on { c.ink } else { c.tint(0.0) })
+        hover_bg: .Some(if on { c.ink } else { c.tint(0.07) }), pressed_bg: .Some(if on { c.ink } else { c.tint(0.13) })
+    })
+    v.button_box(key, kana, .Fixed(36.0), .Fixed(30.0), st, Msg.Leaf { kana: kana.clone() })
+}

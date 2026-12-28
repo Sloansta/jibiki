@@ -1,0 +1,38 @@
+/// Works back from a word as it appears in a sentence (食べられなかった) to the form dictionaries list.
+namespace jibiki
+
+/// Pairs: an ending, then what it may have been. Endings can stack, so the rules run more than once.
+const ENDINGS: str = "なかった ない なければ ない なくて ない なく ない ないで ない ず ない ずに ない ません ます ませんでした ます ました ます まして ます ましょう ます ている て ていた て ています て てる て てた て ていない て ておく て てしまう て てしまった て ちゃう て ちゃった て でいる で でいた で でいます で でる で でしまった で じゃう で じゃった で てください て でください で たい ます たかった たい たくて たい たくない たい たければ たい そう ます ながら ます すぎる ます 過ぎる ます なさい ます かった い くて い くない い く い ければ い さ い さそう い すぎる い しい しい った う った つ った る って う って つ って る いた く いて く いだ ぐ いで ぐ した す して す んだ む んだ ぶ んだ ぬ んで む んで ぶ んで ぬ た る て る わない う かない く がない ぐ さない す たない つ ばない ぶ まない む らない る なない ぬ ない る います う きます く ぎます ぐ します す ちます つ びます ぶ みます む ります る にます ぬ ます る えば う けば く げば ぐ せば す てば つ べば ぶ めば む れば る われる う かれる く がれる ぐ される す たれる つ ばれる ぶ まれる む られる る わせる う かせる く がせる ぐ させる す たせる つ ばせる ぶ ませる む らせる る させる る える う ける く げる ぐ せる す てる つ べる ぶ める む れる る おう う こう く ごう ぐ そう す とう つ ぼう ぶ もう む ろう る よう る え う け く げ ぐ せ す て つ べ ぶ め む れ る ろ る した する して する しない する します する しよう する される する させる する すれば する しろ する きた くる きて くる こない くる きます くる 来た 来る 来て 来る 来ない 来る 来ます 来る 行った 行く 行って 行く いった いく いって いく な だ"
+
+/// Every form the word could come from, nearest first. The caller checks which ones are real words.
+pub fn base_forms(word: str) -> Vec<str> {
+    let table = ENDINGS.split(" ")
+    let out: Vec<str> = [word.clone()]
+    let from: u64 = 0
+    for _ in 0..4 {
+        let to = out.len()
+        for i in from..to {
+            for k in 0..(table.len() / 2) {
+                if out.len() > 400 { return out }
+                let w = out[i].clone()
+                if !w.ends_with(table[k * 2]) { continue }
+                let form = "${w[0..(w.len() - table[k * 2].len())]}${table[k * 2 + 1]}"
+                if form.len() > 3 && !out.any({ x => x == form }) { out.push(move form) }
+            }
+        }
+        from = to
+    }
+    out
+}
+
+/// Whether the word list has this exact word or reading.
+pub fn is_word(words: [u8], word: str) -> bool {
+    let folded = ""
+    for ch in word.chars() { folded.push_scalar(to_hiragana(ch)) }
+    let want = "$folded\t"
+    let at = first_line(words, want)
+    if key_begins(words, at, want) { return true }
+    let want = "$word\t"
+    let at = first_line(words, want)
+    key_begins(words, at, want)
+}

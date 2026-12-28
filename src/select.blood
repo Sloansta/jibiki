@@ -1,0 +1,165 @@
+/// Finding and selecting text on a set page with the mouse.
+namespace jibiki
+
+/// One character's square on the page, the bytes it stands for in `Page.text`, and the definition it is in.
+@derive(Copy)
+pub struct Cell { at: ui.Rect, from: u64, to: u64, line: u64, link: u64 }
+
+/// The area one definition covers. In vertical text it can take several, one per tier.
+@derive(Copy)
+pub struct Block { line: u64, at: ui.Rect }
+
+/// What the mouse is over. `text` is whether it is on a character and not the blank around it.
+@derive(Copy, Eq)
+pub struct Hover { shown: u64, line: u64, link: u64, text: bool }
+
+/// Selected text: the gaps between characters where it began and where the mouse is now.
+@derive(Copy, Eq)
+pub struct Pick { shown: u64, from: u64, to: u64 }
+
+pub fn Pick.low(p: Pick) -> u64 { std.num.min(p.from, p.to) }
+
+pub fn Pick.high(p: Pick) -> u64 { std.num.max(p.from, p.to) }
+
+fn outside(v: f32, from: f32, size: f32) -> f32 {
+    if v < from { from - v } else if v > from + size { v - from - size } else { 0.0 }
+}
+
+/// The nearest character. The row (or column) the mouse is in counts first.
+pub fn Page.cell_at(p: Page, x: f32, y: f32, vertical: bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least: f32 = 0.0
+    for i in 0..p.cells.len() {
+        let r = p.cells[i].at
+        let dx = outside(x, r.x, r.w)
+        let dy = outside(y, r.y, r.h)
+        let far = if vertical { dx * 1000.0 + dy } else { dy * 1000.0 + dx }
+        if best is .None || far < least { best = .Some(i); least = far }
+    }
+    best
+}
+
+/// The nearest gap between characters.
+pub fn Page.gap_at(p: Page, x: f32, y: f32, vertical: bool) -> u64 {
+    let .Some(i) = p.cell_at(x, y, vertical) else { return 0 }
+    let r = p.cells[i].at
+    let after = if vertical { y > r.y + r.h * 0.5 } else { x > r.x + r.w * 0.5 }
+    if after { i + 1 } else { i }
+}
+
+pub fn holds(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+/// The definition and cross-reference under the mouse.
+pub fn Page.hover_at(p: Page, shown: u64, x: f32, y: f32) -> Option<Hover> {
+    for b in p.blocks {
+        if !holds(b.at, x, y) { continue }
+        let link: u64 = 0
+        let text = false
+        for c in p.cells { if holds(c.at, x, y) { text = true; link = c.link } }
+        return .Some(Hover { shown, line: b.line, link, text })
+    }
+    .None
+}
+
+pub fn Page.slice(p: Page, from: u64, to: u64) -> str {
+    if from >= to || to > p.cells.len() { return "" }
+    p.text[p.cells[from].from..p.cells[to - 1].to]
+}
+
+/// Every character of the definition holding character `i`.
+pub fn Page.line_around(p: Page, i: u64) -> (u64, u64) {
+    let from = i
+    let to = i + 1
+    while from > 0 && p.cells[from - 1].line == p.cells[i].line { from -= 1 }
+    while to < p.cells.len() && p.cells[to].line == p.cells[i].line { to += 1 }
+    (from, to)
+}
+
+/// 1 kanji, 2 hiragana, 3 katakana, 4 letters and digits, 0 the rest.
+fn sort_of_char(c: u32) -> u64 {
+    if is_kanji(c) || c == 0x3005 { return 1 }
+    if c >= 0x3041 && c <= 0x309f { return 2 }
+    if c >= 0x30a1 && c <= 0x30ff && c != 0x30fb { return 3 }
+    if is_alnum(c) { 4 } else { 0 }
+}
+
+fn sort_of(s: str) -> u64 {
+    for ch in s.chars() { let c: u32 = ch; return sort_of_char(c) }
+    0
+}
+
+fn has_word(s: str) -> bool {
+    for ch in s.chars() { let c: u32 = ch; if sort_of_char(c) > 0 { return true } }
+    false
+}
+
+/// The word around character `i`. Japanese has no spaces, so this looks for the longest run in the
+/// word list, and settles for neighbours of the same kind of character.
+pub fn Page.word_around(p: Page, words: [u8], i: u64) -> (u64, u64) {
+    let (first, last) = p.line_around(i)
+    let kind = sort_of(p.slice(i, i + 1))
+    if kind == 0 { return (i, i + 1) }
+    let from = i
+    let to = i + 1
+    if kind != 4 {
+        for a in (if i > first + 7 { i - 7 } else { first })..(i + 1) {
+            for b in (i + 1)..(std.num.min(a + 12, last) + 1) {
+                if b - a <= to - from { continue }
+                // The list has whole phrases like 生計を立てる, which dictionaries rarely do.
+                let run = p.slice(a, b)
+                if !run.contains("を") && is_word(words, run) { from = a; to = b }
+            }
+        }
+        if to - from > 1 { return (from, to) }
+    }
+    while from > first && sort_of(p.slice(from - 1, from)) == kind { from -= 1 }
+    while to < last && sort_of(p.slice(to, to + 1)) == kind { to += 1 }
+    (from, to)
+}
+
+/// The selection as a few long strips instead of one square per character.
+pub fn Page.strips(p: Page, from: u64, to: u64, vertical: bool) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    for i in from..std.num.min(to, p.cells.len()) {
+        let r = p.cells[i].at
+        let n = out.len()
+        if n > 0 {
+            let l = out[n - 1]
+            if vertical && l.x == r.x && r.y >= l.y && r.y - l.y - l.h < 30.0 { out[n - 1].h = r.y + r.h - l.y; continue }
+            if !vertical && l.y == r.y && r.x >= l.x { out[n - 1].w = r.x + r.w - l.x; continue }
+        }
+        out.push(r)
+    }
+    out
+}
+
+/// The search bar's text as a page of one line, so the mouse selects in it the same way.
+/// `xs` holds where each character begins, and last of all where the line ends.
+pub fn line_page(text: str, xs: Vec<f32>) -> Page {
+    let p = Page {}
+    for ch in text.chars() {
+        let i = p.cells.len()
+        if i + 1 >= xs.len() { break }
+        let from = p.text.len()
+        p.text.push_scalar(ch)
+        p.cells.push(Cell { at: ui.Rect.new(xs[i], 0.0, xs[i + 1] - xs[i], 20.0), from, to: p.text.len(), line: 0, link: 0 })
+    }
+    p
+}
+
+/// The byte a gap between characters sits at.
+pub fn Page.byte_at(p: Page, gap: u64) -> u64 { if gap < p.cells.len() { p.cells[gap].from } else { p.text.len() } }
+
+/// How far text too long for the search bar has slid left to keep the caret in view.
+/// The toolkit draws it by this same sum but doesn't tell anyone the answer.
+pub fn Page.slide(p: Page, caret: u64, wide: f32) -> f32 {
+    let line: f32 = 0.0
+    let at: f32 = 0.0
+    for c in p.cells {
+        line = c.at.x + c.at.w
+        if c.to <= caret { at = line }
+    }
+    let room = wide - 1.5
+    if line <= room || room <= 0.0 { return 0.0 }
+    std.num.max(0.0, std.num.min(at - room + std.num.min(room * 0.2, 14.0), line - room))
+}

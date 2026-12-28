@@ -1,0 +1,79 @@
+/// Small jobs handed to the operating system: choosing a folder and playing a recording.
+namespace jibiki
+
+fn launch(program: str, args: Vec<str>, stdout: std.sys.Stream) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.stdout = stdout.clone()
+    cmd.stderr = .Null
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: stdout.clone(), stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
+        })?
+        match move child.detach() {
+            .Ok(_) => true
+            .Err(e) => { let std.sys.IoDetachError { child, .. } = move e; child.abort(); false }
+        }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub extern service Native {
+    fn pick_folder(mut out: [u8]) -> i32 = "jibiki_pick_folder"
+    fn frame(cover: u32, foil: u32) -> i32 = "jibiki_frame"
+    fn play(path: [u8]) -> i32 = "jibiki_play"
+}
+
+/// Shows the folder dialog and waits for it. An empty path means it was closed, none that it couldn't open.
+pub fn pick_folder() -> Option<str> needs { Native } {
+    let room = Vec.with_capacity<u8>(4096)
+    for _ in 0..4096 { room.push(0) }
+    let n = Native.pick_folder(mut room)
+    if n < 0 { return .None }
+    .Some(std.text.from_utf8_lossy(room[0..n.to_u64()]))
+}
+
+/// Opens the folder dialog where that takes a separate program. The chosen path lands in the file `answer`.
+pub fn ask_folder(answer: str) -> bool needs { std.sys.Process } {
+    if std.os.target() is .Windows { return false }
+    if std.os.target() is .MacOs {
+        return launch("osascript", ["-e", "POSIX path of (choose folder with prompt \"Choose the folder your dictionaries are in\")"], .File { path: answer.clone() })
+    }
+    launch("zenity", ["--file-selection", "--directory", "--title=Choose the folder your dictionaries are in"], .File { path: answer.clone() })
+}
+
+pub fn play_file(path: str) -> bool needs { std.sys.Process, Native } {
+    if std.os.target() is .Windows { return Native.play(path) == 1 }
+    if std.os.target() is .MacOs { return launch("afplay", [path.clone()], .Null) }
+    launch("ffplay", ["-nodisp", "-autoexit", "-loglevel", "quiet", path.clone()], .Null)
+}
+
+fn le(b: [u8], at: u64, n: u64) -> u64 {
+    let r: u64 = 0
+    for i in 0..n { r = r | (be(b, at + i, 1) << (i * 8)) }
+    r
+}
+
+/// Recordings are WAV without the outer header. MP3 ones become a plain .mp3, the rest a normal .wav.
+/// Gives the file's ending and its bytes.
+pub fn recording(raw: [u8]) -> Option<(str, Vec<u8>)> {
+    let from: u64 = if raw.len() > 12 && raw[0..4] == b"RIFF"[..] { 12 } else { 0 }
+    let kind: u64 = 0
+    let at = from
+    while at + 8 <= raw.len() {
+        let len = le(raw, at + 4, 4)
+        let id = raw[at..(at + 4)]
+        if id == b"fmt "[..] { kind = le(raw, at + 8, 2) }
+        if id == b"data"[..] {
+            let end = std.num.min(at + 8 + len, raw.len())
+            if kind == 0x55 { return .Some(("mp3", raw[(at + 8)..end].to_vec())) }
+            let out: Vec<u8> = []
+            out.push_str("RIFF")
+            out.push_u32_le((end - from + 4).to_u32())
+            out.push_str("WAVE")
+            out.push_bytes(raw[from..end])
+            return .Some(("wav", move out))
+        }
+        at += 8 + len + len % 2
+    }
+    .None
+}

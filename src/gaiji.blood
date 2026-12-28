@@ -1,0 +1,63 @@
+/// The small bitmap fonts each dictionary carries for characters JIS doesn't have.
+namespace jibiki
+
+pub struct GaijiFont { path: str, wide: bool, width: u64, height: u64, first: u64, count: u64 }
+
+/// The sharpest full-width and half-width font in the book's GAIJI folder.
+pub fn open_fonts(dir: str) -> Vec<GaijiFont> needs { std.sys.Fs } {
+    let best: Vec<GaijiFont> = []
+    let .Some(folder) = child(dir, "gaiji") else { return best }
+    for wide in [true, false] {
+        let top: Option<GaijiFont> = .None
+        for e in children(folder) {
+            let name = std.text.ascii_lower_str(e.name)
+            let digits: u64 = if name.starts_with("gai") { 3 } else { 2 }
+            if !name.starts_with("ga") || name.len() < digits + 3 || name.ends_with(".ebz") { continue }
+            let b: [u8] = name
+            let mark: u8 = if wide { 'f' } else { 'h' }
+            if b[digits + 2] != mark { continue }
+            let path = std.path.join(folder, e.name)
+            let head = std.sys.Fs.read(path) ?? []
+            if head.len() < 2048 { continue }
+            let f = GaijiFont { path, wide, width: be(head, 8, 1), height: be(head, 9, 1), first: be(head, 10, 2), count: be(head, 12, 2) }
+            if f.height == 0 || f.height > 64 || f.width == 0 || f.width > 64 { continue }
+            let better = if top is .Some(t) { f.height > t.height } else { true }
+            if better { top = .Some(move f) }
+        }
+        if move top is .Some(f) { best.push(move f) }
+    }
+    best
+}
+
+/// Glyphs never cross a 1024 byte line, and the first 2048 bytes are the header.
+pub fn glyph_at(ix: u64, size: u64) -> u64 {
+    let each = 1024 / size
+    2048 + ix / each * 1024 + ix % each * size
+}
+
+pub struct Bitmap { w: u64, h: u64, rgba: Vec<u8> }
+
+/// The picture for one custom character, ink on clear.
+pub fn GaijiFont.glyph(f: GaijiFont, code: u64, ink: u32) -> Option<Bitmap> needs { std.sys.Fs } {
+    if code < f.first || code & 255 < 33 || code & 255 > 126 { return .None }
+    let ix = ((code >> 8) - (f.first >> 8)) * 94 + (code & 255)
+    if ix < f.first & 255 { return .None }
+    let ix = ix - (f.first & 255)
+    if ix >= f.count { return .None }
+    let row = (f.width + 7) / 8
+    let size = row * f.height
+    let at = glyph_at(ix, size)
+    let raw = std.sys.Fs.read(f.path) ?? []
+    if at + size > raw.len() { return .None }
+    let rgba = Vec.with_capacity<u8>(f.width * f.height * 4)
+    for y in 0..f.height {
+        for x in 0..f.width {
+            let on = (raw[at + y * row + x / 8] >> (7 - x % 8).to_u8()) & 1
+            rgba.push((ink >> 16 & 255).to_u8())
+            rgba.push((ink >> 8 & 255).to_u8())
+            rgba.push((ink & 255).to_u8())
+            rgba.push(if on == 1 { 255 } else { 0 })
+        }
+    }
+    .Some(Bitmap { w: f.width, h: f.height, rgba: move rgba })
+}

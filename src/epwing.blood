@@ -1,0 +1,218 @@
+/// Finds words in an EPWING dictionary: its title, its indexes and where each entry starts.
+namespace jibiki
+
+const PAGE: u64 = 2048
+
+/// A place in a book's text: byte offset from the start of the unpacked HONMON.
+@derive(Copy, Eq)
+pub struct Hit { heading: u64, text: u64 }
+
+pub struct Book {
+    title: str
+    dir: str
+    source: Source
+    kana: u64 = 0
+    written: u64 = 0
+    alphabet: u64 = 0
+    fonts: Vec<GaijiFont> = []
+}
+
+/// Lists a folder's children; an unreadable folder counts as empty.
+pub fn children(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    std.sys.Fs.list(dir) ?? []
+}
+
+/// A child of `dir` by name, whatever its letter case (old discs disagree about case).
+pub fn child(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let want = std.text.ascii_lower_str(name)
+    for e in children(dir) {
+        if std.text.ascii_lower_str(e.name) == want { return .Some(std.path.join(dir, e.name)) }
+    }
+    .None
+}
+
+/// Every book in the folder that holds a CATALOGS file. Books that can't be read are named in `problems`.
+pub fn open_catalog(j: Jis, dir: str, mut problems: Vec<str>) -> Vec<Book> needs { std.sys.Fs } {
+    let books: Vec<Book> = []
+    let .Some(path) = child(dir, "catalogs") else { return books }
+    let raw = std.sys.Fs.read(path) ?? []
+    let n = be(raw, 0, 2)
+    if raw.len() < 16 || n > 50 { problems.push("$path is not an EPWING catalog"); return books }
+    for i in 0..n {
+        let at = 16 + i * 164
+        if at + 164 > raw.len() { break }
+        let title = ""
+        for k in 0..40 {
+            let c = j.char(be(raw, at + 2 + k * 2, 2))
+            if be(raw, at + 2 + k * 2, 2) == 0 { break }
+            title.push_scalar(half_width(if c == 0 { 0x3000 } else { c }))
+        }
+        let folder = ""
+        for k in 0..8 {
+            let c = raw[at + 82 + k]
+            if c > 32 && c < 127 { folder.push_scalar(c.to_u32()) }
+        }
+        let title = title.trim()
+        // A name with a separator in it could point outside the dictionary's folder.
+        if folder == "" || folder.contains("/") || folder.contains("\\") || folder.contains("..") { continue }
+        try { books.push(open_book(title, dir, folder)?) } catch {
+            BadBook { why } => problems.push("$title: $why")
+        }
+    }
+    books
+}
+
+fn open_book(title: str, root: str, folder: str) -> Book needs { std.sys.Fs } fails { BadBook } {
+    let .Some(dir) = child(root, folder) else { fail BadBook { why: "folder $folder is missing" } }
+    let data = child(dir, "data") ?? dir.clone()
+    let found: Option<str> = .None
+    for name in ["honmon2", "honmon", "honmon.ebz"] {
+        if found is .None { found = child(data, name) }
+    }
+    let .Some(path) = found else { fail BadBook { why: "no HONMON file" } }
+    let source = Source.open(path)?
+    let fd = open_file(source.path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let top = source.read(fd, 0, PAGE)?
+    let book = Book { title: title.clone(), dir: dir.clone(), source: move source }
+    let n = be(top, 1, 1)
+    for i in 1..(n + 1) {
+        let id = be(top, i * 16, 1)
+        let start = be(top, i * 16 + 2, 4)
+        if start == 0 { continue }
+        if id == 0x90 { book.kana = start }
+        if id == 0x91 { book.written = start }
+        if id == 0x92 { book.alphabet = start }
+    }
+    if book.kana == 0 && book.written == 0 && book.alphabet == 0 { fail BadBook { why: "it has no word index" } }
+    book.fonts = open_fonts(dir)
+    book
+}
+
+fn codes_at(b: [u8], at: u64, len: u64) -> Vec<u16> {
+    [be(b, at + k * 2, 2).to_u16() for k in 0..(len / 2)]
+}
+
+fn starts_with(word: Vec<u16>, prefix: Vec<u16>) -> bool {
+    if word.len() < prefix.len() { return false }
+    for i in 0..prefix.len() { if word[i] != prefix[i] { return false } }
+    true
+}
+
+/// Less, equal or greater, with a shorter word sorting before a longer one it begins.
+fn compare(a: Vec<u16>, b: Vec<u16>) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] != b[i] { return a[i].cmp(b[i]) }
+    }
+    a.len().cmp(b.len())
+}
+
+/// Index keys are padded with zeros; drop them before comparing.
+fn unpadded(move key: Vec<u16>) -> Vec<u16> {
+    while key.len() > 0 && key[key.len() - 1] == 0 { key.truncate(key.len() - 1) }
+    key
+}
+
+/// The word as typed, with katakana and hiragana counted as the same.
+fn folded(codes: Vec<u16>) -> Vec<u16> {
+    [if c >= 0x2521 && c <= 0x2573 { c - 0x100 } else { c } for c in codes]
+}
+
+/// One word in an index: the key it is filed under, the word itself and where its entry is.
+pub struct Filed { filed: Vec<u16>, own: Vec<u16>, hit: Hit }
+
+/// Goes down the branch pages to the leaf page where `key` belongs, or gives 0 when every key comes before it.
+fn leaf_page(b: Book, fd: std.os.Fd, start: u64, key: Vec<u16>) -> u64 needs { std.sys.Fs } fails { BadBook } {
+    let page = start
+    for _ in 0..8 {
+        let raw = b.source.read(fd, (page - 1) * PAGE, PAGE)?
+        if raw.len() < PAGE { return 0 }
+        if raw[0] & 0x80 != 0 { return page }
+        let len = raw[1].to_u64()
+        let next: u64 = 0
+        // Take the first child whose last key is not before ours.
+        for i in 0..be(raw, 2, 2) {
+            let at = 4 + i * (len + 4)
+            if at + len + 4 > PAGE { break }
+            if !(compare(unpadded(codes_at(raw, at, len)), key) is .Less) {
+                next = be(raw, at + len, 4)
+                break
+            }
+        }
+        if next == 0 { return 0 }
+        page = next
+    }
+    0
+}
+
+/// The words on a leaf page. A group can run on from the page before, so `group` carries its key over.
+pub fn read_leaf(leaf: [u8], mut group: Vec<u16>) -> Vec<Filed> {
+    let out: Vec<Filed> = []
+    let grouped = leaf[0] & 0x10 != 0
+    let fixed = leaf[1].to_u64()
+    let at: u64 = 4
+    for _ in 0..be(leaf, 2, 2) {
+        if at + 14 > PAGE { break }
+        let kind: u8 = if grouped { leaf[at] } else { 0 }
+        if kind == 0x80 {
+            let len = leaf[at + 1].to_u64()
+            group = codes_at(leaf, at + 4, len)
+            at += 4 + len
+            continue
+        }
+        let len = fixed
+        if grouped { len = leaf[at + 1].to_u64(); at += 2 } else if fixed == 0 { len = leaf[at].to_u64(); at += 1 }
+        let own = unpadded(codes_at(leaf, at, len))
+        at += len
+        let hit = Hit { text: place(leaf, at), heading: place(leaf, at + 6) }
+        at += 12
+        out.push(Filed { filed: if kind == 0xc0 { group.clone() } else { own.clone() }, own: move own, hit })
+    }
+    out
+}
+
+/// Walks one index. With `whole` only exact matches count, otherwise any word that starts with `key`.
+fn search_index(b: Book, fd: std.os.Fd, start: u64, key: Vec<u16>, word: Vec<u16>, whole: bool, limit: u64, mut out: Vec<Hit>) needs { std.sys.Fs } fails { BadBook } {
+    if start == 0 || key.len() == 0 { return }
+    let page = leaf_page(b, fd, start, key)?
+    if page == 0 { return }
+    let group: Vec<u16> = []
+    // Read forward until the keys pass ours.
+    for _ in 0..65 {
+        let leaf = b.source.read(fd, (page - 1) * PAGE, PAGE)?
+        if leaf.len() < PAGE || leaf[0] & 0x80 == 0 { return }
+        for x in read_leaf(leaf, mut group) {
+            if !starts_with(x.filed, key) {
+                if compare(x.filed, key) is .Greater { return }
+                continue
+            }
+            let match_own = folded(x.own)
+            let ok = if whole { compare(match_own, word) is .Equal } else { starts_with(match_own, word) }
+            if ok && !out.any({ h => h.text == x.hit.text }) {
+                out.push(x.hit)
+                if out.len() >= limit { return }
+            }
+        }
+        if leaf[0] & 0x20 != 0 { return }
+        page += 1
+    }
+}
+
+fn place(b: [u8], at: u64) -> u64 {
+    let page = be(b, at, 4)
+    if page == 0 { 0 } else { (page - 1) * PAGE + be(b, at + 4, 2) }
+}
+
+/// Up to `limit` places where the book explains `query`.
+pub fn Book.find(b: Book, fd: std.os.Fd, j: Jis, query: str, whole: bool, limit: u64) -> Vec<Hit> needs { std.sys.Fs } fails { BadBook } {
+    let codes = j.written_key(query)
+    let out: Vec<Hit> = []
+    if codes.len() == 0 { return out }
+    let kana_only = true
+    for c in codes { if !((c >= 0x2421 && c <= 0x2576) || c == 0x213c) { kana_only = false } }
+    let word = folded(codes)
+    if kana_only { search_index(b, fd, b.kana, kana_key(codes), word, whole, limit, mut out)? }
+    if out.len() < limit { search_index(b, fd, b.written, codes, word, whole, limit, mut out)? }
+    if out.len() == 0 { search_index(b, fd, b.alphabet, codes, word, whole, limit, mut out)? }
+    out
+}

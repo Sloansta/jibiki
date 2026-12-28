@@ -1,0 +1,364 @@
+/// Opens the window and does the jobs the interface asks for.
+namespace jibiki
+
+@derive(Copy, Eq, Show) pub enum Win { Main }
+
+fn shell(s: App, mut sh: ui.app.Shell<Win, Msg>) {
+    let spec = ui.app.WindowSpec {
+        kind: ui.app.WindowKind.Standard { initial_size: ui.app.Size.new(1120.0, 780.0), min: .Some(ui.app.Size.new(820.0, 480.0)) }
+        theme: if s.settings.dark { .Dark } else { .Light }, capacity: 4096
+    }
+    sh.window_with(.Main, "字引 Jibiki", spec)
+    if s.settings.watch || s.waiting || s.toast != "" { sh.every("tick", std.time.millis(400), .Tick) }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host, Native } {
+        let s = App {
+            jis: Jis.new(), words: std.sys.Fs.read(data_file("words.tsv")) ?? [], settings: Settings.load(), images: Map.new()
+        }
+        load_books(mut s)
+        if std.sys.Env.arg(0) is .Some(word) { s.field.set(word); s.jobs.push(Job.Go { place: Place.Word { text: word.clone() } }) }
+        let r = ui.app.Runner.open<Win, Msg>()
+        defer r.close()
+        r.font(MINCHO, data_file("fonts/NotoSerifJP-VF.ttf"))
+        r.font(MINCHO_BOLD, data_file("fonts/NotoSerifJP-VF.ttf"), 3)
+        r.font(GOTHIC, data_file("fonts/NotoSansJP-VF.ttf"))
+        r.font(GOTHIC_BOLD, data_file("fonts/NotoSansJP-VF.ttf"), 3)
+        let widths = Widths { host: 0, face: MINCHO.to_u64(), known: Map.new() }
+        let clip = ""
+        let started = false
+        let framed: Option<bool> = .None
+        while r.next(mut s, shell, draw, on) {
+            let host = r.window_handle(.Main)
+            if host == 0 { continue }
+            widths.host = host
+            if !started {
+                started = true
+                clip = ui.engine.host_clipboard_read(host) ?? ""
+                let _ = r.send(mut s, .Main, .Focus, on)
+            }
+            if framed != .Some(s.settings.dark) {
+                framed = .Some(s.settings.dark)
+                let _ = Native.frame(cover_ink(s.settings.dark), foil_ink(s.settings.dark))
+            }
+            let busy = s.jobs.len() > 0
+            // A job can queue another one, such as a copied word asking for a lookup.
+            while s.jobs.len() > 0 {
+                for job in std.mem.replace(mut s.jobs, []) { run_job(mut s, job, host, mut clip) }
+            }
+            if set_pages(mut s, mut r, mut widths) || busy { r.invalidate(.Main) }
+            scroll_page(mut s, mut r)
+            if s.line.text != s.field.value { s.line = measure(s.field.value, host) }
+            let on_text = s.offer is .None && (s.pulling || s.hauling is .Some(_) || s.over_field || (s.hover is .Some(h) && h.text))
+            let shape: ui.PointerCursor = if on_text { .Text } else { .Default }
+            // The host skips this when the shape is already the one showing.
+            let _ = ui.WindowHost.set_cursor(host, shape.raw())
+        }
+        0
+    }
+}
+
+/// The window moves 24 points per wheel notch, which crawls on a long entry, so each step is
+/// stretched to three times that. Page Up and Page Down land here too.
+fn scroll_page(mut s: App, mut r: ui.app.Runner<Win, Msg>) {
+    let .Some(ix) = r.find_slot(.Main) else { return }
+    let .Some(slot) = r.take_slot(ix) else { return }
+    let id = ui.key("root").child("page").child("body").child("leaf").child("page${s.set_for}")
+    if s.scroll_page != s.set_for { s.scroll_page = s.set_for; s.scroll = 0.0 }
+    let now = slot.session.scene.scroll_of(id)
+    let by = (now - s.scroll) * 2.0
+    let most: f32 = 0.0
+    if slot.session.scene.scroll_range_for(id.bits) is .Some(range) {
+        most = range.most
+        by += s.page_by * range.height * 0.9
+    }
+    s.page_by = 0.0
+    let focus = slot.session.scene.focused()
+    let top = ui.key("root").child("page")
+    let search = top.child("top").child(SEARCH)
+    let path = top.child("setup").child("add").child("path")
+    let typing = focus == search || focus == path
+    let over = slot.session.scene.hovered()
+    s.composing = slot.session.scene.eph.preedit is .Some(_)
+    s.over_field = over == search || over == path
+    let refocused = typing != s.typing
+    s.typing = typing
+    s.scroll = now
+    let moved = by != 0.0 && slot.session.scene.eph.scroll_by(id, by, most, slot.session.scene.now_ns)
+    if moved { s.scroll = slot.session.scene.scroll_of(id) }
+    r.restore_slot(ix, move slot)
+    if moved || refocused { r.invalidate(.Main) }
+}
+
+fn load_books(mut s: App) needs { std.sys.Fs } {
+    s.books = []
+    s.problems = []
+    let all: Vec<Book> = []
+    for folder in s.settings.folders {
+        let found = scan(s.jis, folder, mut s.problems)
+        for b in move found { if !all.any({ a => a.same(b) }) { all.push(move b) } }
+    }
+    // The ones moved to the top come first, the rest stay in folder order.
+    let rest: Vec<Book> = []
+    for title in s.settings.order {
+        rest = []
+        for b in move all { if b.title == title { s.books.push(move b) } else { rest.push(move b) } }
+        all = std.mem.take(mut rest)
+    }
+    s.books.append_move(all)
+    s.found = Found {}
+    s.here = .None
+    s.trail = []
+    s.only = .None
+}
+
+fn answer_file() -> str needs { std.sys.Env, std.sys.Process } {
+    std.path.join(temp_dir(), "jibiki-folder-${std.sys.Process.pid()}.txt")
+}
+
+fn temp_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("TEMP") ?? std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+}
+
+fn run_job(mut s: App, job: Job, host: u64, mut clip: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, Native } {
+    match job {
+        .Go { place } => {
+            s.only = .None
+            s.rev += 1
+            if place is .Browse { book, kana, at } {
+                s.show_leaf(browse(s.books, s.jis, book, kana, at), book, kana)
+                return
+            }
+            s.found = match place {
+                .Word { text } => look_up(s.books, s.jis, s.words, text)
+                .Reference { book, to, .. } => follow(s.books, s.jis, book, to)
+                .Browse { .. } => Found {}
+            }
+            s.open_at(if place is .Word { text } { text } else { "" })
+            s.here = .Some(place.clone())
+        }
+        .Copy { text } => {
+            clip = text.clone()
+            s.say(if ui.engine.host_clipboard_write(host, text) { "Copied" } else { "Could not copy that" })
+        }
+        .Play { shown, sound } => if !play(s, shown, sound) { s.say("Could not play that recording") }
+        .AskFolder => {
+            if pick_folder() is .Some(path) { if path != "" { add_folder(mut s, path) }; return }
+            let _ = try std.sys.Fs.remove(answer_file())
+            s.waiting = ask_folder(answer_file())
+            if !s.waiting { s.say("No folder dialog on this system. Paste the path instead.") }
+        }
+        .AddFolder { path } => add_folder(mut s, path)
+        .Rescan => load_books(mut s)
+        .Accept => accept(mut s)
+        .Paste => {
+            let text = (ui.engine.host_clipboard_read(host) ?? "").trim()
+            if text == "" { s.say("There is no text to paste") }
+            else if text.contains("\n") || text.char_count() > 60 { s.say("That is too long to look up") }
+            else {
+                s.field.set(text)
+                s.go(Place.Word { text })
+            }
+        }
+        .Save => if !s.settings.save() { s.say("Could not save your settings") }
+        .Clipboard => {
+            if s.waiting {
+                let answer = std.sys.Fs.read_text(answer_file()) ?? ""
+                if answer.ends_with("\n") {
+                    s.waiting = false
+                    let _ = try std.sys.Fs.remove(answer_file())
+                    if answer.trim() != "" { add_folder(mut s, answer.trim()) }
+                }
+            }
+            if !s.settings.watch { return }
+            let now = ui.engine.host_clipboard_read(host) ?? ""
+            if now == clip { return }
+            clip = now.clone()
+            let word = clipboard_word(now)
+            if word != "" && s.books.len() > 0 {
+                s.field.set(word)
+                s.go(Place.Word { text: word })
+            }
+        }
+    }
+}
+
+/// A copied word worth looking up, or nothing for sentences, code and other long text.
+pub fn clipboard_word(text: str) -> str {
+    let word = text.trim()
+    for cut in ["「", "」", "『", "』", "。", "、", "（", "）", "…", "！", "？", "\u{3000}"] { word = word.replace(cut, "") }
+    if word.contains("\n") || word.char_count() > 24 || !is_japanese(word) { return "" }
+    word
+}
+
+fn add_folder(mut s: App, path: str) needs { std.sys.Fs, std.sys.Env } {
+    let clean = path.replace("\"", "").trim()
+    if s.settings.folders.any({ f => f == clean }) { s.say("That folder is already added"); return }
+    if !(std.sys.Fs.exists(clean) ?? false) { s.say("There is no folder at that path"); return }
+    let problems: Vec<str> = []
+    let titles: Vec<str> = []
+    let new: Vec<Book> = []
+    let have: u64 = 0
+    let found = scan(s.jis, clean, mut problems)
+    for b in move found {
+        if s.books.any({ a => a.same(b) }) || new.any({ a => a.same(b) }) { have += 1; continue }
+        titles.push(b.title.clone())
+        new.push(move b)
+    }
+    if titles.len() > 0 { s.offer = .Some(Offer { path: clean, titles: move titles, have }) }
+    else if have > 0 { s.say("Every dictionary in that folder is already here") }
+    else { s.say("No EPWING dictionaries in that folder") }
+}
+
+fn accept(mut s: App) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(o) = std.mem.take(mut s.offer) else { return }
+    let here = std.mem.take(mut s.here)
+    s.settings.folders.push(o.path.clone())
+    load_books(mut s)
+    // Whatever was on the page gets looked up again, now in the new ones too.
+    if move here is .Some(p) { if p is .Word { .. } { s.jobs.push(Job.Go { place: move p }) } }
+    s.path.set("")
+    s.setup = false
+    let n = o.titles.len()
+    s.say(if n == 1 { "Added 1 dictionary" } else { "Added $n dictionaries" })
+    if !s.settings.save() { s.say("Added, but the settings could not be saved") }
+}
+
+fn play(s: App, shown: u64, sound: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, Native } {
+    if shown >= s.found.shown.len() { return false }
+    let x = s.found.shown[shown]
+    if sound >= x.entry.sounds.len() || x.book >= s.books.len() { return false }
+    let at = x.entry.sounds[sound]
+    let len = std.num.min(at.to - at.from, 8_000_000)
+    try {
+        let b = s.books[x.book]
+        let fd = open_file(b.source.path)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let raw = b.source.read(fd, at.from, len)?
+        let .Some(rec) = recording(raw) else { return false }
+        let path = std.path.join(temp_dir(), "jibiki-sound-${std.sys.Process.pid()}-$sound.${rec.0}")
+        std.sys.Fs.write_atomic(path, rec.1)?
+        play_file(path)
+    } catch { _ => false }
+}
+
+/// Asks the window where each character of the search bar's text begins and ends.
+fn measure(text: str, host: u64) -> Page needs { ui.WindowHost } {
+    let bytes: Vec<u64> = [0]
+    let xs: Vec<f32> = []
+    let so_far = ""
+    for ch in text.chars() { so_far.push_scalar(ch); bytes.push(so_far.len()) }
+    if ui.host_field_offsets(host, std.bytes.of_str(text), 18.0, MINCHO.to_u64(), bytes, mut xs) == 0 { return Page {} }
+    line_page(text, xs)
+}
+
+/// Lays the pages out again when the results, the direction or the window's width changed.
+fn set_pages(mut s: App, mut r: ui.app.Runner<Win, Msg>, mut widths: Widths) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    let .Some(info) = r.window(.Main) else { return false }
+    let room = info.w - SIDE_W - THUMB_W - PAGE_PAD * 2.0 - 1.0
+    let width = if s.settings.vertical { room } else if room < PAGE_MAX { room } else { PAGE_MAX }
+    // Columns fit the window's height, so nobody has to scroll halfway down a column.
+    let fits = info.h - 64.0 - HEAD_H - 28.0 - 36.0 - 24.0
+    let tier = if !s.settings.vertical || fits > TIER * BASE { TIER * BASE } else if fits < BASE * 10.0 { BASE * 10.0 } else { fits }
+    if width < 100.0 || (s.rev == s.set_for && width == s.set_width && tier == s.set_tier) {
+        if s.images_for == s.look() { return false }
+        load_images(mut s, mut r, widths.host)
+        return true
+    }
+    if s.rev == s.set_for { s.rev += 1 }
+    s.set_for = s.rev
+    s.set_width = width
+    s.set_tier = tier
+    s.pick = .None
+    s.hover = .None
+    for i in 0..s.found.shown.len() {
+        let e = s.found.shown[i].entry
+        let page = if s.settings.vertical { set_columns(e, width, tier, BASE, mut widths) } else { set_rows(e, width, BASE, mut widths) }
+        s.found.shown[i].page = move page
+    }
+    load_images(mut s, mut r, widths.host)
+    true
+}
+
+/// A number for the direction and colours pictures have to match.
+fn App.look(s: App) -> u64 { (if s.settings.vertical { 1 } else { 0 }) + (if s.settings.dark { 2 } else { 0 }) }
+
+/// The window holds 256 pictures at most, so start over when a new page would not fit.
+fn load_images(mut s: App, mut r: ui.app.Runner<Win, Msg>, host: u64) needs { std.sys.Fs, ui.WindowHost } {
+    if s.images.len() > 150 || s.images_for != s.look() {
+        s.images_for = s.look()
+        for id in s.images.values_view() { let _ = ui.WindowHost.release_image(host, id.raw.to_u64()) }
+        s.images = Map.new()
+    }
+    s.paint += 1
+    for x in s.found.shown {
+        for p in x.page.pics {
+            let key = image_key(x.book, p)
+            if s.images.contains(key) || s.images.len() >= 240 || x.book >= s.books.len() { continue }
+            let .Some(bits) = picture(s.books[x.book], p, s.settings.vertical, s.settings.dark) else { continue }
+            let id = ui.ImageId.none()
+            let _ = r.with_window(.Main, { mut w => id = w.upload_image(bits.rgba, bits.w, bits.h) })
+            if !id.is_none() { s.images.insert(key, id) }
+        }
+    }
+}
+
+fn picture(b: Book, p: Pic, turn: bool, dark: bool) -> Option<Bitmap> needs { std.sys.Fs } {
+    if p.gaiji > 0 {
+        // Some books keep a character only in the other width's font, so try that second.
+        for pass in 0..2 {
+            for f in b.fonts {
+                if f.wide != ((p.gaiji & HALF == 0) == (pass == 0)) { continue }
+                if f.glyph(p.gaiji & 0xffff, if dark { 0xe8e0d2 } else { 0x201b16 }) is .Some(g) { return .Some(g.clone()) }
+            }
+        }
+        return .None
+    }
+    try {
+        let fd = open_file(b.source.path)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let head = b.source.read(fd, p.picture, 8)?
+        let len = le(head, 4, 4)
+        if len > 4_000_000 { return .None }
+        let img = image.decode(b.source.read(fd, p.picture + 8, len)?, image.Caps { max_pixels: 4_000_000 })?
+        let w = img.w.to_u64()
+        let h = img.h.to_u64()
+        let flat = Bitmap { w, h, rgba: lift_ink(img.pixels, dark) }
+        .Some(if turn { stand_up(flat) } else { move flat })
+    } catch { _ => .None }
+}
+
+/// Keeps a picture's dark and red ink and lets its yellow or white backing go clear.
+fn lift_ink(px: Vec<u8>, dark: bool) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(px.len())
+    for i in 0..(px.len() / 4) {
+        let r = px[i * 4].to_u32()
+        let g = px[i * 4 + 1].to_u32()
+        let is_red = r > g + 90
+        let c: u32 = if is_red { if dark { 0xf08a84 } else { 0xb0232a } } else if dark { 0xe8e0d2 } else { 0x201b16 }
+        for k in [16u32, 8u32, 0u32] { out.push((c >> k & 255).to_u8()) }
+        out.push((255 - g).to_u8())
+    }
+    out
+}
+
+/// For vertical text: the kana stays upright and its red pitch line moves from above it to its right.
+fn stand_up(b: Bitmap) -> Bitmap {
+    let side = std.num.max(b.w, b.h)
+    let out = Vec.with_capacity<u8>(side * side * 4)
+    for _ in 0..(side * side * 4) { out.push(0) }
+    let drop = (side - b.h) / 2
+    for pass in 0..2 {
+        for y in 0..b.h {
+            for x in 0..b.w {
+                let from = (y * b.w + x) * 4
+                let is_red = b.rgba[from].to_u32() > b.rgba[from + 1].to_u32() + 60
+                if is_red != (pass == 1) || b.rgba[from + 3] < 40 { continue }
+                let to = if is_red { (x * side + side - 1 - y) * 4 } else { ((y + drop) * side + x) * 4 }
+                for k in 0..4 { out[to + k] = b.rgba[from + k] }
+            }
+        }
+    }
+    Bitmap { w: side, h: side, rgba: move out }
+}

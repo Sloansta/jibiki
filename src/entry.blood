@@ -1,0 +1,287 @@
+/// Reads one dictionary entry into lines of styled text.
+namespace jibiki
+
+@derive(Copy, Eq, Show)
+pub enum Look { Body, Head, Small }
+
+/// A stretch of text, or one custom character (`gaiji`), or one picture (`picture`, a text offset).
+/// Custom characters written in half-width mode carry `HALF` on top of their code.
+/// `link` is the text offset a cross-reference points to.
+pub struct Span { text: str = "", look: Look = .Body, gaiji: u64 = 0, picture: u64 = 0, link: u64 = 0 }
+
+pub struct Line { indent: u64 = 0, spans: Vec<Span> = [] }
+
+/// A recording inside the book, as unpacked byte offsets.
+@derive(Copy, Eq)
+pub struct Sound { from: u64, to: u64 }
+
+pub struct Entry {
+    lines: Vec<Line> = []
+    sounds: Vec<Sound> = []
+    cut: bool = false
+}
+
+const MAX_ENTRY: u64 = 49_152
+
+/// Two decimal digits per byte, the way EPWING writes places inside its text.
+fn bcd(b: [u8], at: u64, n: u64) -> u64 {
+    let r: u64 = 0
+    for i in at..(at + n) {
+        let c = be(b, i, 1)
+        r = r * 100 + (c >> 4) * 10 + (c & 15)
+    }
+    r
+}
+
+fn bcd_place(b: [u8], at: u64) -> u64 {
+    let page = bcd(b, at, 4)
+    if page == 0 { 0 } else { (page - 1) * 2048 + bcd(b, at + 4, 2) }
+}
+
+/// How many bytes a control code takes, itself included.
+fn code_len(b: [u8], at: u64) -> u64 {
+    let c = be(b, at + 1, 1)
+    let next = be(b, at + 2, 1)
+    if c == 0x09 || c == 0x41 || c == 0x14 || c == 0x4c || c == 0xe0 { 4 }
+    else if c == 0x42 { if next == 0 { 4 } else { 2 } }
+    else if c == 0x45 { if next == 0x1f { 2 } else { 4 } }
+    else if c == 0x62 || c == 0x63 || c == 0x64 || c == 0x4b || c == 0x52 { 8 }
+    else if c == 0x53 { 10 }
+    else if c == 0x44 { 12 }
+    else if c == 0x4a { 18 }
+    else if c == 0x4d || c == 0x3c { 20 }
+    else if c == 0x4f { 34 }
+    else if c == 0x39 { 46 }
+    else { 2 }
+}
+
+pub const HALF: u64 = 0x10000
+
+struct Pen { text: str = "", look: Look = .Body, line: Line = Line {} }
+
+fn Pen.flush(mut p: Pen) {
+    if p.text == "" { return }
+    p.line.spans.push(Span { text: std.mem.take(mut p.text), look: p.look })
+}
+
+fn Pen.look(mut p: Pen, look: Look) {
+    if p.look != look { p.flush(); p.look = look }
+}
+
+/// Watches for the end of an entry. Entries run straight into each other, so the next one starts
+/// where the opening keyword code shows up a second time, or where any keyword stands back at the
+/// opening margin after indented text.
+struct Ending { opening: Option<u64> = .None, margin: u64 = 0, indent: u64 = 0, deeper: bool = false }
+
+/// Takes the control code at `at` into account; true when a new entry starts there.
+fn Ending.at(mut s: Ending, b: [u8], at: u64) -> bool {
+    let c = b[at + 1]
+    if c == 0x03 { return true }
+    if c == 0x09 { s.indent = be(b, at + 2, 2); if s.indent > s.margin { s.deeper = true } }
+    if c != 0x41 { return false }
+    let id = be(b, at + 2, 2)
+    let .Some(first) = s.opening else {
+        s.opening = .Some(id)
+        s.margin = s.indent
+        s.deeper = false
+        return false
+    }
+    first == id || (s.deeper && s.indent <= s.margin)
+}
+
+pub fn parse_entry(j: Jis, b: [u8]) -> Entry {
+    let e = Entry {}
+    let p = Pen {}
+    let at: u64 = 0
+    let half = false
+    let head = false
+    let small: u64 = 0
+    let ending = Ending {}
+    let link_from: Option<u64> = .None
+    let done = false
+    while at + 1 < b.len() {
+        if b[at] != 0x1f {
+            let code = be(b, at, 2)
+            at += 2
+            if code >= 0xa100 {
+                p.flush()
+                p.line.spans.push(Span { gaiji: if half { code | HALF } else { code }, look: p.look })
+                continue
+            }
+            let c = j.char(code)
+            if c == 0 {
+                // An unassigned cell or padding.
+                if code == 0x2121 { c = 0x3000 } else { continue }
+            }
+            if half { c = half_width(c) }
+            p.text.push_scalar(c)
+            continue
+        }
+        let c = b[at + 1]
+        let n = code_len(b, at)
+        if at + n > b.len() { break }
+        if ending.at(b, at) { done = true; break }
+        if c == 0x41 { head = true }
+        if c == 0x61 { head = false }
+        if c == 0x04 { half = true }
+        if c == 0x05 { half = false }
+        if c == 0x06 || c == 0x0e { small += 1 }
+        if (c == 0x07 || c == 0x0f) && small > 0 { small -= 1 }
+        p.look(if small > 0 { .Small } else if head { .Head } else { .Body })
+        if c == 0x09 && p.text == "" && p.line.spans.len() == 0 { p.line.indent = std.num.min(be(b, at + 2, 2), 8) }
+        if c == 0x0a {
+            p.flush()
+            let line = std.mem.replace(mut p.line, Line {})
+            let indent = line.indent
+            if line.spans.len() > 0 { e.lines.push(move line) }
+            if link_from is .Some(_) { link_from = .Some(0) }
+            p.line.indent = indent
+        }
+        if c == 0x42 { p.flush(); link_from = .Some(p.line.spans.len()) }
+        if c == 0x62 {
+            let to = bcd_place(b, at + 2)
+            p.flush()
+            // The target only turns up after the text it belongs to.
+            if link_from is .Some(first) && to > 0 {
+                for k in first..p.line.spans.len() { p.line.spans[k].link = to }
+            }
+            link_from = .None
+        }
+        if c == 0x3c {
+            let place = bcd_place(b, at + 14)
+            if place > 0 { p.flush(); p.line.spans.push(Span { picture: place }) }
+        }
+        if c == 0x4a {
+            let s = Sound { from: bcd_place(b, at + 6), to: bcd_place(b, at + 12) }
+            if s.from > 0 && s.to > s.from { e.sounds.push(s) }
+        }
+        at += n
+    }
+    p.flush()
+    if p.line.spans.len() > 0 { e.lines.push(std.mem.replace(mut p.line, Line {})) }
+    e.cut = !done && b.len() >= MAX_ENTRY
+    e
+}
+
+/// The entry at `at`. Most are short, so read a little first and more only when it runs on.
+pub fn Book.entry(b: Book, fd: std.os.Fd, j: Jis, at: u64) -> Entry needs { std.sys.Fs } fails { BadBook } {
+    let raw = b.source.read(fd, at, 4096)?
+    let first = parse_entry(j, raw)
+    if raw.len() < 4096 || entry_ends(raw) { return first }
+    parse_entry(j, b.source.read(fd, at, MAX_ENTRY)?)
+}
+
+/// Whether the text holds the entry's end, by the same rule `parse_entry` stops on.
+fn entry_ends(b: [u8]) -> bool {
+    let at: u64 = 0
+    let ending = Ending {}
+    while at + 4 <= b.len() {
+        if b[at] != 0x1f { at += 2; continue }
+        if ending.at(b, at) { return true }
+        at += code_len(b, at)
+    }
+    false
+}
+
+/// The entry as plain text, for the clipboard.
+pub fn Entry.plain(e: Entry) -> str {
+    let out = ""
+    for line in e.lines {
+        if out != "" { out.push("\n") }
+        for s in line.spans {
+            if s.gaiji > 0 { out.push("〓") }
+            // Small kana is a reading for the word before it.
+            else if s.reading() { out.push("（${s.text}）") }
+            else { out.push(s.text) }
+        }
+    }
+    out
+}
+
+/// Whether this is a small kana reading for the word before it.
+pub fn Span.reading(s: Span) -> bool { s.look is .Small && s.text != "" && all_kana(s.text) }
+
+fn all_kana(s: str) -> bool {
+    for ch in s.chars() { if !is_kana(ch) { return false } }
+    true
+}
+
+/// The word to paste somewhere else: the first spelling inside 【】, or the headword itself.
+pub fn Entry.word(e: Entry) -> str {
+    if e.lines.len() == 0 { return "" }
+    let line = ""
+    for s in e.lines[0].spans { if s.gaiji == 0 && !(s.look is .Small) { line.push(s.text) } }
+    word_of(line)
+}
+
+/// The kana the headword opens with, without its marks.
+pub fn Entry.kana(e: Entry) -> str {
+    let out = ""
+    if e.lines.len() == 0 { return out }
+    for s in e.lines[0].spans {
+        if s.gaiji > 0 || s.look is .Small { continue }
+        for ch in s.text.chars() {
+            let c: u32 = ch
+            if is_kana(c) && c != 0x30fb { out.push_scalar(c) }
+            // Dots and hyphens only show where the word's parts meet.
+            else if c != 0x30fb && c != 0x2010 && c != 0x2d { return out }
+        }
+    }
+    out
+}
+
+fn word_of(line: str) -> str {
+    let japanese = is_japanese(line)
+    for pair in ["【 】", "{ }"] {
+        let marks = pair.split(" ")
+        let from = (line.find(marks[0]) ?? line.len()) + marks[0].len()
+        let to = line.find(marks[1]) ?? 0
+        if from < to {
+            let word = bare(line[from..to], true, japanese)
+            if word != "" { return word }
+        }
+    }
+    bare(line, false, japanese)
+}
+
+/// Kana in brackets, as in 掛(か)る, may be written or left out. Written is the usual way now.
+fn with_endings(text: str) -> str {
+    let out = ""
+    let rest = text
+    while rest != "" {
+        let from = rest.find("(") ?? rest.len()
+        out.push(rest[..from])
+        if from == rest.len() { break }
+        let to = rest.find(")") ?? 0
+        if to < from + 2 || !all_hiragana(rest[(from + 1)..to]) { out.push(rest[from..]); break }
+        out.push(rest[(from + 1)..to])
+        rest = rest[(to + 1)..]
+    }
+    out
+}
+
+fn all_hiragana(s: str) -> bool {
+    for ch in s.chars() { let c: u32 = ch; if c < 0x3041 || c > 0x309f { return false } }
+    true
+}
+
+/// Drops the marks dictionaries put inside a word, and stops at whatever follows it.
+fn bare(marked: str, listed: bool, japanese: bool) -> str {
+    let text = if listed && japanese { with_endings(marked) } else { marked }
+    let out = ""
+    let last: u32 = 0
+    for ch in text.chars() {
+        let c: u32 = ch
+        let split = c == 0x30fb || c == 0xff0c || c == 0x3001
+        // Between spellings a dot separates them, inside kana it only shows where the ending starts.
+        if split && listed && out != "" { break }
+        if split && c == 0x30fb && !(last >= 0x3041 && last <= 0x309f) && !listed && out != "" { out.push_scalar(c); continue }
+        if split { continue }
+        if japanese && out != "" && (c == 0x20 || c == 0x3000 || c == 0x5b || c == 0x28 || c == 0xff08 || c == 0x3014 || c == 0xff3b) { break }
+        // Marks for reading and usage, not part of the word.
+        if c == 0x2010 || c == 0x25bd || c == 0x25bc || c == 0xd7 || c == 0x3000 || (japanese && c == 0x2d) { continue }
+        out.push_scalar(c)
+        last = c
+    }
+    out.trim()
+}

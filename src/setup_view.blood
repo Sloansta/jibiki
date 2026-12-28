@@ -1,0 +1,89 @@
+/// The page for adding and ordering dictionaries, and the question asked before adding a folder.
+namespace jibiki
+
+fn big_button(mut v: ui.View<Msg>, c: Paint) -> ui.StyleId {
+    v.style(ui.Style {
+        pad: ui.Insets.xy(18.0, 10.0), radius: 3.0, bg: .Some(c.button), hover_bg: .Some(ui.Color.from_rgb(0x961c23, 1.0)), pressed_bg: .Some(ui.Color.from_rgb(0x7d161c, 1.0))
+        color: .Some(ui.Color.from_rgb(0xffffff, 1.0)), font: ui.Font.aligned(14.0, GOTHIC_BOLD, .Center)
+    })
+}
+
+pub fn offer(mut v: ui.View<Msg>, c: Paint, o: Offer) {
+    let n = o.titles.len()
+    let shade = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.45)) })
+    v.col("offer", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(30.0), style: shade }) { mut v =>
+        // The page behind can't take keys while this is open, so it needs its own.
+        v.key(.Enter, ui.Mods {}, .Accept)
+        v.key(.Escape, ui.Mods {}, .Decline)
+        let sheet = v.style(ui.Style { bg: .Some(c.paper), border: .Some(c.rule), border_w: 1.0, radius: 4.0 })
+        v.col("sheet", ui.Box { w: .Fixed(520.0), gap: 12.0, pad: ui.Insets.all(26.0), style: sheet }) { mut v =>
+            let big = v.style(words_style(22.0, MINCHO_BOLD, c.ink))
+            let text = v.style(words_style(16.0, GOTHIC, c.ink))
+            let small = v.style(words_style(13.0, GOTHIC, c.soft))
+            v.text("ask", if n == 1 { "Add this dictionary?" } else { "Add all $n dictionaries?" }, big)
+            v.text("path", o.path, small)
+            v.scroll("list", ui.Box { h: .Fixed(std.num.min(n, 9).to_f32() * 30.0 + 6.0), gap: 6.0 }) { mut v =>
+                for i in 0..n { v.item_styled(i, o.titles[i], text) }
+            }
+            if o.have > 0 { v.text("have", if o.have == 1 { "1 more is already in Jibiki." } else { "${o.have} more are already in Jibiki." }, small) }
+            v.row("answer", ui.Box { gap: 10.0, align: .Center, justify: .End }) { mut v =>
+                chip(mut v, c, "no", "No, go back", false, .Decline)
+                let st = big_button(mut v, c)
+                v.button_box("yes", if n == 1 { "Yes, add it" } else { "Yes, add all" }, .Hug, .Fixed(42.0), st, .Accept)
+            }
+        }
+    }
+}
+
+pub fn setup(mut v: ui.View<Msg>, c: Paint, s: App) {
+    v.scroll("setup", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.xy(60.0, 44.0) }) { mut v =>
+        let big = v.style(words_style(30.0, MINCHO_BOLD, c.ink))
+        let text = v.style(words_style(15.0, GOTHIC, c.ink))
+        let name = v.style(words_style(17.0, GOTHIC, c.ink))
+        let small = v.style(words_style(13.0, GOTHIC, c.soft))
+        let bad = v.style(words_style(13.0, GOTHIC, c.red))
+        v.text("title", if s.books.len() == 0 { "Add your dictionaries" } else { "Dictionaries" }, big)
+        if s.books.len() == 0 {
+            v.text("t1", "Jibiki reads EPWING dictionaries you already have. None are included.", text)
+            v.text("t2", "1.  Unzip your dictionaries if they are still in .zip or .rar files.", text)
+            v.text("t3", "2.  Put them together in one folder. Each one holds a file called CATALOGS.", text)
+            v.text("t4", "3.  Choose that folder. Jibiki finds every dictionary inside and offers to add them all.", text)
+        }
+        v.row("add", ui.Box { gap: 10.0, align: .Center, max_w: 860.0 }) { mut v =>
+            let st = big_button(mut v, c)
+            v.button_box("choose", if s.waiting { "Waiting for the dialog…" } else { "Choose a folder" }, .Hug, .Fixed(42.0), st, .AskFolder)
+            let field = v.style(ui.Style { bg: .Some(c.field), hover_bg: .Some(c.field_lit), border: .Some(c.rule), border_w: 1.0, radius: 3.0, pad: ui.Insets.xy(12.0, 8.0), color: .Some(if s.path.value == "" { c.soft } else { c.ink }), caret_ink: .Some(c.red) })
+            v.text_field("path", "or paste a folder path here", s.path, ui.FieldSpec { w: .Fill, h: .Fixed(42.0), font: .Some(ui.Font.sized(14.0, GOTHIC)), style: field }) { move e => Msg.PathTyped { change: move e } }
+            chip(mut v, c, "go", "Add", false, .AddPath)
+        }
+        for i in 0..s.settings.folders.len() {
+            v.row_ix(i, ui.Box { gap: 12.0, align: .Center, max_w: 860.0 }) { mut v =>
+                v.text_box("folder", s.settings.folders[i], .Fill, .Hug, text)
+                chip(mut v, c, "remove", "Remove", false, Msg.RemoveFolder { ix: i })
+            }
+        }
+        if s.books.len() > 1 { v.text("order", "Results follow this order. Drag a row to move it, here or in the list beside your results.", small) }
+        v.col("list", ui.Box { max_w: 860.0 }) { mut v =>
+            for i in 0..s.books.len() {
+                let st = v.style(ui.Style { radius: 5.0, hover_bg: .Some(c.tint(0.05)) })
+                v.row_ix(i, ui.Box { h: .Fixed(34.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+                    carried(mut v, c, s, i, 34.0, 860.0, false)
+                    let spine = v.style(ui.Style { bg: .Some(cloth(s.books[i].title)) })
+                    v.rect("spine", ui.Box { w: .Fixed(7.0), h: .Fixed(24.0), style: spine })
+                    v.spacer("space", .Fixed(4.0), .Fixed(1.0))
+                    v.text_box("title", s.books[i].title, .Fill, .Hug, name)
+                    if i > 0 {
+                        chip(mut v, c, "top", "Top", false, Msg.Move { book: i, to: 0 })
+                        chip(mut v, c, "up", "Up", false, Msg.Move { book: i, to: i - 1 })
+                    }
+                    if i + 1 < s.books.len() { chip(mut v, c, "down", "Down", false, Msg.Move { book: i, to: i + 1 }) }
+                }
+            }
+        }
+        if s.settings.folders.len() > 0 && s.books.len() == 0 {
+            v.text("empty", "No EPWING dictionaries in there. Look for a folder with a file called CATALOGS.", bad)
+        }
+        for i in 0..s.problems.len() { v.item_styled(2000 + i, "Skipped ${s.problems[i]}", small) }
+        v.text("credit", "Suggestions come from JMdict by the EDRDG (edrdg.org), used under CC BY-SA 4.0.", small)
+    }
+}

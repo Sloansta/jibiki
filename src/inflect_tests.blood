@@ -1,0 +1,30 @@
+namespace jibiki
+
+fn comes_from(word: str, base: str) -> bool { base_forms(word).any({ f => f == base }) }
+
+test "conjugated words lead back to their dictionary form" {
+    assert comes_from("食べられなかった", "食べる")
+    assert comes_from("走った", "走る")
+    assert comes_from("読んでいる", "読む")
+    assert comes_from("書きました", "書く")
+    assert comes_from("美しかった", "美しい")
+    assert comes_from("行って", "行く")
+    assert comes_from("勉強しました", "勉強する")
+    assert comes_from("泳いだ", "泳ぐ")
+    assert !comes_from("走った", "食べる")
+    assert base_forms("").len() == 1
+}
+
+test "only whole romaji counts as Japanese" {
+    assert whole_romaji("kanji") && whole_romaji("Shinbun")
+    assert !whole_romaji("houses") && !whole_romaji("")
+}
+
+test "clipboard lookups take words and leave the rest alone" {
+    assert clipboard_word(" 走っていた。\n") == "走っていた"
+    assert clipboard_word("「漢字」") == "漢字"
+    assert clipboard_word("hello") == ""
+    assert clipboard_word("") == ""
+    assert clipboard_word("一行目\n二行目") == ""
+    assert clipboard_word("これはとても長い文章なので辞書で調べる言葉ではありませんよね") == ""
+}

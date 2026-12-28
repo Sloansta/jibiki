@@ -1,0 +1,31 @@
+namespace jibiki
+
+test "the thumb index files a word under its row and steps through the kana" {
+    assert thumb_of("こころ") == .Some(1) && thumb_of("がくせい") == .Some(1) && thumb_of("パン") == .Some(5)
+    assert thumb_of("を") == .Some(9) && thumb_of("house") == .None && thumb_of("") == .None
+    assert thumb_kana(1, "") == "か" && thumb_kana(1, "か") == "き" && thumb_kana(1, "こ") == "か"
+    assert thumb_kana(7, "よ") == "や" && thumb_kana(9, "ん") == "わ" && thumb_kana(99, "") == ""
+}
+
+test "sense numbers are found at the start of a definition" {
+    assert number_len("（１）こころ") == 3 && number_len("①人") == 1 && number_len("❶人") == 1 && number_len("（文）") == 0 && number_len("") == 0
+}
+
+test "an index page lists its words, with grouped ones under the group's key" {
+    let raw: Vec<u8> = [0x90 | 0x20 | 0x40, 0, 0, 3]
+    // A group filed under か, one spelling in it, and a word of its own.
+    raw.push_bytes([0x80, 2, 0, 1, 0x24, 0x2b])
+    raw.push_bytes([0xc0, 2, 0x32, 0x63, 0, 0, 0, 2, 0, 5, 0, 0, 0, 1, 0, 0])
+    raw.push_bytes([0x00, 2, 0x24, 0x2d, 0, 0, 0, 3, 0, 0, 0, 0, 0, 1, 0, 0])
+    while raw.len() < 2048 { raw.push(0) }
+    let group: Vec<u16> = []
+    let words = read_leaf(raw, mut group)
+    assert words.len() == 2
+    assert words[0].filed == [0x242b] && words[0].own == [0x3263] && words[0].hit.text == 2053
+    assert words[1].filed == [0x242d] && words[1].hit.text == 4096
+}
+
+test "voiced and small kana are filed under the plain one" {
+    let j = Jis.new()
+    assert first_kana(j, "がっこう") == "か" && first_kana(j, "パン") == "は" && first_kana(j, "house") == "" && first_kana(j, "") == ""
+}

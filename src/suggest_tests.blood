@@ -1,0 +1,48 @@
+namespace jibiki
+
+const SAMPLE: str = "たべる\t食べる\tたべる\t25\nたべもの\t食べ物\tたべもの\t5\nつくえ\t机\tつくえ\t9\nテレビ\tテレビ\tテレビ\t3\nてれび\tテレビ\tテレビ\t3\n机\t机\tつくえ\t9\n食べる\t食べる\tたべる\t25\n食べ物\t食べ物\tたべもの\t5\n"
+
+fn sorted_sample() -> Vec<u8> {
+    let rows = SAMPLE.trim().split("\n")
+    rows.sort_by { a, b => a.cmp(b) }
+    let out: Vec<u8> = []
+    for r in rows { out.push_str(r); out.push_byte('\n') }
+    out
+}
+
+fn words_of(typed: str) -> str {
+    let d = sorted_sample()
+    let out = ""
+    for s in suggest(d, typed, 5) { out.push(s.word); out.push(" ") }
+    out.trim()
+}
+
+test "suggestions start with what was typed, common words first" {
+    assert words_of("食") == "食べ物 食べる"
+    assert words_of("たべ") == "食べ物 食べる"
+    assert words_of("たべる") == "食べる"
+    assert words_of("テレ") == "テレビ"
+    assert words_of("てれ") == "テレビ"
+    assert words_of("tabe") == "食べ物 食べる"
+    assert words_of("tsuku") == "机"
+    assert words_of("") == "" && words_of("ん") == "" && words_of("鬱") == ""
+}
+
+test "romaji" {
+    assert romaji_to_kana("gakkou") == "がっこう"
+    assert romaji_to_kana("kan'i") == "かんい"
+    assert romaji_to_kana("shinbun") == "しんぶ"
+    assert romaji_to_kana("shinbunn") == "しんぶん"
+    assert romaji_to_kana("tab") == "た"
+    assert romaji_to_kana("kyo") == "きょ"
+    assert romaji_to_kana("a1b2c3") == ""
+}
+
+test "text that is already Japanese is not read as romaji" {
+    assert romaji_to_kana("心") == "" && romaji_to_kana("taべる") == ""
+}
+
+test "the app finds its own folder from a Windows path" {
+    assert folder_of("C:\\My Apps\\Jibiki\\Jibiki.exe") == "C:/My Apps/Jibiki"
+    assert folder_of("/opt/jibiki/jibiki") == "/opt/jibiki"
+}

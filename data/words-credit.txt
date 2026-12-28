@@ -1,0 +1,8 @@
+words.tsv is built from JMdict, the property of the Electronic Dictionary Research and Development
+Group (EDRDG), and is used in conformance with the Group's licence.
+
+https://www.edrdg.org/wiki/index.php/JMdict-EDICT_Dictionary_Project
+https://www.edrdg.org/edrdg/licence.html
+
+words.tsv is shared under the same licence as JMdict: Creative Commons Attribution-ShareAlike 4.0.
+https://creativecommons.org/licenses/by-sa/4.0/

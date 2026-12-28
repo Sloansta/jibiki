@@ -1,0 +1,16 @@
+Package {
+    name: "jibiki"
+    version: "0.1.0"
+    entry: "jibiki.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["jibiki_*"]
+        macos: Link { c_sources: ["native/helpers.c"] }
+        linux: Link { c_sources: ["native/helpers.c"] }
+        windows: Link { c_sources: ["native/helpers.c"], libs: ["ole32", "winmm", "user32", "dwmapi", "uxtheme", "gdi32"] }
+    } }
+}

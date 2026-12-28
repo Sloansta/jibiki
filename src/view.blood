@@ -1,0 +1,341 @@
+/// Draws the window: search bar, dictionary list and the reading page.
+namespace jibiki
+
+pub const MINCHO: u8 = 16
+pub const MINCHO_BOLD: u8 = 17
+pub const GOTHIC: u8 = 18
+pub const GOTHIC_BOLD: u8 = 19
+
+pub const BASE: f32 = 18.0
+pub const SIDE_W: f32 = 268.0
+pub const PAGE_PAD: f32 = 44.0
+pub const PAGE_MAX: f32 = 780.0
+pub const TIER: f32 = 24.0
+
+/// The cover's two colours, which the window frame takes too.
+pub fn cover_ink(dark: bool) -> u32 { if dark { 0x131a2b } else { 0x1c2741 } }
+pub fn foil_ink(dark: bool) -> u32 { if dark { 0xcdae69 } else { 0xdcc07f } }
+
+/// Every colour in the window, once for paper and once for the dark.
+@derive(Copy)
+pub struct Paint { paper: ui.Color, edge: ui.Color, field: ui.Color, field_lit: ui.Color, ink: ui.Color, soft: ui.Color, rule: ui.Color, red: ui.Color, button: ui.Color, picked: ui.Color, cover: ui.Color, foil: ui.Color }
+
+fn solid(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+pub fn paint(dark: bool) -> Paint {
+    if dark {
+        Paint { paper: solid(0x1c1a17), edge: solid(0x25221e), field: solid(0x141210), field_lit: solid(0x2b2722), ink: solid(0xe8e0d2), soft: solid(0xaaa08f), rule: solid(0x3d3831), red: solid(0xf08a84), button: solid(0xb0232a), picked: ui.Color.from_rgb(0x4a78b8, 0.5), cover: solid(cover_ink(true)), foil: solid(foil_ink(true)) }
+    } else {
+        Paint { paper: solid(0xfaf5e8), edge: solid(0xece3cf), field: solid(0xfffcf3), field_lit: solid(0xf5eddb), ink: solid(0x201b16), soft: solid(0x625848), rule: solid(0xcfc3ab), red: solid(0xb0232a), button: solid(0xb0232a), picked: ui.Color.from_rgb(0x8db4e6, 0.5), cover: solid(cover_ink(false)), foil: solid(foil_ink(false)) }
+    }
+}
+
+/// The ink at a fraction of its strength, for hovers.
+pub fn Paint.tint(c: Paint, a: f32) -> ui.Color { ui.Color { a, ..c.ink } }
+
+fn words_style(size: f32, face: u8, color: ui.Color) -> ui.Style {
+    ui.Style { font: ui.Font.sized(size, face), color: .Some(color) }
+}
+
+/// A quiet text button. `on` marks the one that is switched on.
+pub fn chip(mut v: ui.View<Msg>, c: Paint, key: str, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(11.0, 6.0), radius: 3.0, font: ui.Font.aligned(13.0, GOTHIC, .Center)
+        color: .Some(if on { c.paper } else { c.ink })
+        bg: .Some(if on { c.ink } else { c.tint(0.0) })
+        hover_bg: .Some(if on { c.ink } else { c.tint(0.07) }), pressed_bg: .Some(if on { c.ink } else { c.tint(0.13) })
+    })
+    v.button_box(key, label, .Hug, .Fixed(32.0), st, move msg)
+}
+
+pub fn draw(_w: Win, s: App, mut v: ui.View<Msg>) {
+    let c = paint(s.settings.dark)
+    let bg = v.style(ui.Style { bg: .Some(c.paper) })
+    v.stack("root", ui.Box { h: .Fill, style: bg }) { mut v =>
+        v.key(.Enter, ui.Mods {}, .Submit)
+        v.key(.Escape, ui.Mods {}, .Escape)
+        v.key(.Left, ui.Mods { opt: true }, .Back)
+        v.key(ui.KeyIn.Char { ch: 'l' }, ui.Mods { cmd: true }, .Escape)
+        v.key(.PageDown, ui.Mods {}, Msg.Page { down: true })
+        v.key(.PageUp, ui.Mods {}, Msg.Page { down: false })
+        if !s.typing && s.pick is .Some(p) && p.from != p.to { v.key(ui.KeyIn.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopyPick) }
+        if !s.typing && s.offer is .None { v.key(ui.KeyIn.Char { ch: 'v' }, ui.Mods { cmd: true }, .Paste) }
+        if s.tips.len() > 0 {
+            v.key(.Down, ui.Mods {}, Msg.Step { down: true })
+            v.key(.Up, ui.Mods {}, Msg.Step { down: false })
+        }
+        v.col("page", ui.Box { h: .Fill }) { mut v =>
+            top_bar(mut v, c, s)
+            if s.setup || s.books.len() == 0 { setup(mut v, c, s) } else { reading(mut v, c, s) }
+        }
+        if s.tips.len() > 0 { suggestions(mut v, c, s) }
+        if s.offer is .Some(o) { offer(mut v, c, o) }
+        if !s.pulling && s.toast == "" { pick_bar(mut v, c, s) }
+        if s.toast != "" {
+            let spot = v.style(ui.Style { overlay: true, blocks_input: false })
+            v.col("toast", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets.all(26.0), style: spot }) { mut v =>
+                let st = v.style(ui.Style { pad: ui.Insets.xy(18.0, 10.0), radius: 3.0, bg: .Some(c.ink) })
+                let text = v.style(words_style(13.0, GOTHIC, c.paper))
+                v.row("box", ui.Box { w: .Hug, style: st }) { mut v => v.text("text", s.toast, text) }
+            }
+        }
+    }
+}
+
+fn top_bar(mut v: ui.View<Msg>, c: Paint, s: App) {
+    let on = c.on_cover()
+    let st = v.style(ui.Style { bg: .Some(c.cover) })
+    v.row("top", ui.Box { h: .Fixed(64.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 0.0), style: st }) { mut v =>
+        let field = v.style(ui.Style {
+            bg: .Some(c.field), hover_bg: .Some(c.field_lit), border: .Some(c.foil), border_w: 1.0, radius: 3.0, pad: ui.Insets.xy(14.0, 8.0)
+            color: .Some(if s.field.value == "" { c.soft } else { c.ink }), caret_ink: .Some(c.red), font: ui.Font.sized(18.0, MINCHO)
+        })
+        plate(mut v, c)
+        if s.trail.len() > 0 { chip(mut v, on, "back", "← Back", false, .Back) }
+        v.text_field(SEARCH, "Search in Japanese, kana or romaji", s.field, ui.FieldSpec { w: .Fill, h: .Fixed(42.0), font: .Some(ui.Font.sized(18.0, MINCHO)), style: field }) { move e => Msg.Typed { change: move e } }
+        v.on_input({ move e => read_search(s, e) })
+        chip(mut v, on, "rows", "横書き", !s.settings.vertical, Msg.Vertical { on: false })
+        chip(mut v, on, "columns", "縦書き", s.settings.vertical, Msg.Vertical { on: true })
+        chip(mut v, on, "watch", if s.settings.watch { "Clipboard on" } else { "Clipboard off" }, s.settings.watch, .Watch)
+        chip(mut v, on, "dark", if s.settings.dark { "Light" } else { "Dark" }, false, .Dark)
+        chip(mut v, on, "books", "Dictionaries", s.setup, Msg.Setup { open: !s.setup })
+    }
+    let foil = v.style(ui.Style { bg: .Some(c.foil) })
+    v.rect("under", ui.Box { h: .Fixed(2.0), style: foil })
+}
+
+fn suggestions(mut v: ui.View<Msg>, c: Paint, s: App) {
+    let left: f32 = 20.0 + PLATE_W + 8.0 + if s.trail.len() > 0 { 80.0 } else { 0.0 }
+    let spot = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("tips", ui.Box { h: .Fill, pad: ui.Insets { left, top: 58.0, right: 0.0, bottom: 0.0, specified: true }, style: spot }) { mut v =>
+        let sheet = v.style(ui.Style { bg: .Some(c.field), border: .Some(c.rule), border_w: 1.0, radius: 3.0, pad: ui.Insets.all(6.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.16 })
+        v.col("sheet", ui.Box { w: .Fixed(420.0), style: sheet }) { mut v =>
+            for i in 0..s.tips.len() {
+                let here = s.picked is .Some(p) && p == i
+                let st = v.style(ui.Style { radius: 2.0, pad: ui.Insets.xy(10.0, 0.0), bg: .Some(if here { c.tint(0.08) } else { c.field }), hover_bg: .Some(c.tint(0.05)) })
+                v.row_ix(i, ui.Box { h: .Fixed(36.0), gap: 12.0, align: .Center, style: st }) { mut v =>
+                    v.on_click(Msg.Choose { word: s.tips[i].word.clone() })
+                    let big = v.style(words_style(18.0, MINCHO, c.ink))
+                    v.text("word", s.tips[i].word, big)
+                    if s.tips[i].reading != s.tips[i].word {
+                        let small = v.style(words_style(13.0, GOTHIC, c.soft))
+                        v.text("reading", s.tips[i].reading, small)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Shows what can be done with selected text.
+fn pick_bar(mut v: ui.View<Msg>, c: Paint, s: App) {
+    let text = s.picked_text()
+    if text == "" { return }
+    let spot = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("picked", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets.all(22.0), style: spot }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(c.field), border: .Some(c.rule), border_w: 1.0, radius: 4.0, pad: ui.Insets.all(5.0), shadow_blur: 20.0, shadow_dy: 6.0, shadow_alpha: 0.2 })
+        v.row("bar", ui.Box { w: .Hug, gap: 4.0, align: .Center, style: st }) { mut v =>
+            chip(mut v, c, "copy", "Copy  Ctrl+C", false, .CopyPick)
+            if text.char_count() <= 24 && !text.contains("\n") && has_word(text) { chip(mut v, c, "look", "Look up $text", false, .LookPick) }
+        }
+    }
+}
+
+/// Lets a dictionary's row be dragged to another place, and marks where it would land. The toolkit drops
+/// mouse clicks on anything draggable, so with `opens` a press that never moved picks the dictionary.
+pub fn carried(mut v: ui.View<Msg>, c: Paint, s: App, book: u64, tall: f32, wide: f32, opens: bool) {
+    if s.carry is .Some(m) && m.1 == book && m.0 != book {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, if m.1 < m.0 { 0.0 } else { tall - 3.0 }, wide, 3.0), fill: c.red })
+    }
+    let count = s.books.len()
+    v.on_drag({ e =>
+        let rows = (book.to_f32() * tall + tall * 0.5 + e.dy) / tall
+        let to = if rows < 0.0 { 0 } else { std.num.min(rows.to_u64(), count - 1) }
+        match e.kind {
+            .Move => if s.carry is .Some(m) && m.1 == to { .None } else if s.carry is .None && to == book { .None } else { .Some(Msg.Carry { book, to }) }
+            .End => if s.carry is .Some(_) { .Some(Msg.Move { book, to }) } else if opens && to == book { .Some(Msg.Only { book: .Some(book) }) } else { .None }
+            .Cancel => .Some(Msg.Move { book, to: book })
+            _ => .None
+        }
+    })
+}
+
+fn side_row(mut v: ui.View<Msg>, c: Paint, s: App, ix: u64, title: str, count: u64, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(if on { c.paper } else { c.edge }), hover_bg: .Some(if on { c.paper } else { c.tint(0.05) }) })
+    v.row_ix(ix, ui.Box { h: .Fixed(38.0), gap: 10.0, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 14.0, bottom: 0.0, specified: true }, style: st }) { mut v =>
+        v.on_click(move msg)
+        if ix > 0 { carried(mut v, c, s, ix - 1, 38.0, SIDE_W, true) }
+        // A spine in the dictionary's own cloth. The one being read is pulled out a little.
+        let tab = v.style(ui.Style { bg: .Some(if ix == 0 { c.cover } else { cloth(title) }) })
+        v.rect("tab", ui.Box { w: .Fixed(if on { 14.0 } else { 7.0 }), h: .Fill, style: tab })
+        v.stack("name", ui.Box { h: .Fixed(25.0) }) { mut v =>
+            let _ = v.paint_text(title, ui.PaintText { at: ui.Rect.new(0.0, 0.0, if on { 195.0 } else { 202.0 }, 25.0), color: if count > 0 || s.open_book() is .Some(_) { c.ink } else { c.soft }, font: ui.Font.sized(16.0, GOTHIC) })
+        }
+        if s.open_book() is .Some(_) { return }
+        let n = v.style(words_style(12.0, GOTHIC, if count > 0 { c.red } else { c.soft }))
+        v.text("n", if count == 0 { "–" } else if ix > 0 && count >= PER_BOOK { "$count+" } else { "$count" }, n)
+    }
+}
+
+fn reading(mut v: ui.View<Msg>, c: Paint, s: App) {
+    v.row("body", ui.Box { h: .Fill }) { mut v =>
+        let side = v.style(ui.Style { bg: .Some(c.edge) })
+        v.scroll("side", ui.Box { w: .Fixed(SIDE_W), h: .Fill, pad: ui.Insets.xy(0.0, 12.0), style: side }) { mut v =>
+            side_row(mut v, c, s, 0, "All dictionaries", s.found.shown.len(), s.only is .None && s.open_book() is .None, Msg.Only { book: .None })
+            for i in 0..s.books.len() {
+                let n: u64 = 0
+                for x in s.found.shown { if x.book == i { n += 1 } }
+                side_row(mut v, c, s, i + 1, s.books[i].title, n, s.only == .Some(i) || s.open_book() == .Some(i), Msg.Only { book: .Some(i) })
+            }
+        }
+        let line = v.style(ui.Style { bg: .Some(c.rule) })
+        v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: line })
+        v.col("leaf", ui.Box { h: .Fill }) { mut v =>
+            binding(mut v, c)
+            if s.here is .Some(_) { running_head(mut v, c, s) }
+            // A new key for each lookup, so every new page starts at the top.
+            v.scroll("page${s.set_for}", ui.Box { h: .Fill, pad: ui.Insets.xy(PAGE_PAD, 28.0), gap: 8.0 }) { mut v =>
+                if s.here is .None {
+                    title_page(mut v, c)
+                }
+                if s.found.note != "" {
+                    let st = v.style(words_style(14.0, GOTHIC, c.soft))
+                    v.text("note", s.found.note, st)
+                }
+                for p in s.found.problems {
+                    let st = v.style(words_style(13.0, GOTHIC, c.red))
+                    v.label_styled(p, st)
+                }
+                if s.open_book() is .Some(_) { kana_strip(mut v, c, s) }
+                let any = false
+                for i in 0..s.found.shown.len() {
+                    if s.only is .Some(o) && s.found.shown[i].book != o { continue }
+                    any = true
+                    entry(mut v, c, s, i)
+                }
+                if !any && s.only is .Some(_) && s.found.shown.len() > 0 {
+                    let st = v.style(words_style(14.0, GOTHIC, c.soft))
+                    v.text("none", "This dictionary has no entry for it.", st)
+                }
+                if s.open_book() is .Some(_) { v.row("turn", ui.Box { justify: .End }) { mut v => turn_buttons(mut v, c, s) } }
+            }
+        }
+        thumbs(mut v, c, s)
+    }
+}
+
+/// The dictionary's name on a slip of its own cloth.
+fn slip(mut v: ui.View<Msg>, s: App, book: u64) {
+    if book >= s.books.len() { return }
+    let title = s.books[book].title
+    let st = v.style(ui.Style { bg: .Some(cloth(title)), radius: 2.0, pad: ui.Insets.xy(9.0, 2.0) })
+    let text = v.style(words_style(15.0, GOTHIC_BOLD, solid(0xfdf6e6)))
+    v.row("slip", ui.Box { w: .Hug, style: st }) { mut v => v.text("book", title, text) }
+}
+
+fn entry_buttons(mut v: ui.View<Msg>, c: Paint, s: App, ix: u64) {
+    let sounds = s.found.shown[ix].entry.sounds.len()
+    for n in 0..std.num.min(sounds, 4) {
+        chip(mut v, c, "sound$n", if sounds == 1 { "▶ Listen" } else { "▶ ${n + 1}" }, false, Msg.Play { shown: ix, sound: n })
+    }
+    let x = s.found.shown[ix]
+    if s.open_book() is .None && x.book < s.books.len() && s.books[x.book].kana > 0 && x.entry.kana() != "" {
+        chip(mut v, c, "near", "Nearby words", false, Msg.Nearby { shown: ix })
+    }
+    chip(mut v, c, "word", "Copy word", false, Msg.CopyWord { shown: ix })
+    chip(mut v, c, "all", "Copy entry", false, Msg.CopyEntry { shown: ix })
+}
+
+fn entry(mut v: ui.View<Msg>, c: Paint, s: App, ix: u64) {
+    let x = s.found.shown[ix]
+    v.col_ix(ix, ui.Box { gap: 4.0, max_w: s.set_width, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 14.0, specified: true } }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed(32.0), gap: 2.0, align: .Center }) { mut v =>
+            // Vertical text starts at the right, so there the name goes on the right too.
+            if !s.settings.vertical { slip(mut v, s, x.book) }
+            else { entry_buttons(mut v, c, s, ix) }
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            if !s.settings.vertical { entry_buttons(mut v, c, s, ix) }
+            else { slip(mut v, s, x.book) }
+        }
+        v.stack("page", ui.Box { h: .Fixed(x.page.height) }) { mut v =>
+            under_text(mut v, c, s, ix)
+            v.col_rev("text", (s.set_for * 4096 + s.paint) * 4096 + ix, ui.Box { h: .Fixed(x.page.height) }) { mut v => paint_page(mut v, c, s, ix) }
+        }
+        v.on_input({ move e => read_mouse(s, ix, e) })
+        if x.entry.cut {
+            let st = v.style(words_style(13.0, GOTHIC, c.soft))
+            v.text("cut", "This entry is longer than Jibiki can show.", st)
+        }
+        let line = v.style(ui.Style { bg: .Some(c.rule) })
+        v.rect("rule", ui.Box { h: .Fixed(1.0), style: line })
+    }
+}
+
+fn paint_page(mut v: ui.View<Msg>, c: Paint, s: App, ix: u64) {
+    let page = s.found.shown[ix].page
+    let book = s.found.shown[ix].book
+    for r in page.strokes { let _ = v.paint_rect(ui.PaintRect { at: r, fill: c.ink, radius: 1.0 }) }
+    for y in page.rules { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, s.set_width, 1.0), fill: c.rule }) }
+    for m in page.marks {
+        let face = if m.bold { GOTHIC_BOLD } else if m.look is .Head { MINCHO_BOLD } else { MINCHO }
+        let color = if m.link { c.red } else if m.look is .Small { c.soft } else { c.ink }
+        let _ = v.paint_text(m.text, ui.PaintText { at: ui.Rect.new(m.x, m.y, m.w + m.size * 4.0, m.size * 1.45), color, font: ui.Font.sized(m.size, face) })
+    }
+    if page.pics.len() == 0 { return }
+    v.stack("over", ui.Box { h: .Fixed(page.height) }) { mut v =>
+        for i in 0..page.pics.len() {
+            let p = page.pics[i]
+            if s.images.get_view(image_key(book, p)) is .Some(id) {
+                v.col_at("pic", i, ui.Box { w: .Fixed(p.x + p.width()), h: .Hug, pad: ui.Insets { left: p.x, top: p.y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                    v.image("i", ui.Size { w: p.width(), h: p.size }, id.to_owned())
+                }
+            }
+        }
+    }
+}
+
+/// The definition under the mouse and the selection, drawn before the text so the text stays crisp.
+fn under_text(mut v: ui.View<Msg>, c: Paint, s: App, ix: u64) {
+    let page = s.found.shown[ix].page
+    if s.hover is .Some(h) && h.shown == ix && !s.pulling {
+        for b in page.blocks { if b.line == h.line { let _ = v.paint_rect(ui.PaintRect { at: b.at, fill: c.tint(if s.settings.dark { 0.03 } else { 0.1 }), radius: 6.0 }) } }
+        if h.link > 0 {
+            for l in page.cells { if l.link == h.link && l.line == h.line { let _ = v.paint_rect(ui.PaintRect { at: l.at, fill: ui.Color { a: 0.14, ..c.red } }) } }
+        }
+    }
+    if s.pick is .Some(p) && p.shown == ix {
+        for r in page.strips(p.low(), p.high(), s.settings.vertical) { let _ = v.paint_rect(ui.PaintRect { at: r, fill: c.picked }) }
+    }
+}
+
+/// The toolkit's text field only places the caret, so dragging and double clicks are handled here.
+fn read_search(s: App, e: ui.InputEvent) -> ui.Reply<Msg> {
+    let x = e.x - 14.0
+    match e.kind {
+        .Down { button, clicks } => if button is .Left && !s.composing { .Send(Msg.Grab { x, wide: e.rect.w - 28.0, clicks, shift: e.mods.shift }) } else { .Pass }
+        .Move => if s.hauling is .Some(_) { .Send(Msg.Haul { x }) } else { .Pass }
+        .Up { .. } => .Send(.Release)
+        .Cancel => .Send(.Release)
+        _ => .Pass
+    }
+}
+
+fn read_mouse(s: App, ix: u64, e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button, clicks } => if button is .Left { .Send(Msg.Press { shown: ix, x: e.x, y: e.y, clicks, shift: e.mods.shift }) } else { .Pass }
+        .Move => {
+            if s.pulling { return .Send(Msg.Pull { x: e.x, y: e.y }) }
+            let at = s.found.shown[ix].page.hover_at(ix, e.x, e.y)
+            // Most moves stay on the same definition, so there is nothing to redraw.
+            if at == s.hover { .Pass } else { .Send(Msg.Point { at }) }
+        }
+        .Up { .. } => .Send(.Release)
+        .Cancel => .Send(.Release)
+        .Leave => .Send(Msg.Point { at: .None })
+        _ => .Pass
+    }
+}
+
+/// One number per custom character or picture across all books.
+pub fn image_key(book: u64, p: Pic) -> u64 { (book << 48) | (if p.gaiji > 0 { p.gaiji } else { (1 << 47) | p.picture }) }
+

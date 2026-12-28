@@ -1,0 +1,121 @@
+/// Search suggestions from the bundled word list (data/words.tsv), never from the user's dictionaries.
+namespace jibiki
+
+pub struct Suggestion { word: str, reading: str, rank: u64 }
+
+/// Where the line holding byte `at` starts.
+fn line_start(d: [u8], at: u64) -> u64 {
+    let i = at
+    while i > 0 && d[i - 1] != '\n' { i -= 1 }
+    i
+}
+
+fn key_before(d: [u8], line: u64, want: [u8]) -> bool {
+    for i in 0..want.len() {
+        if line + i >= d.len() { return true }
+        let c = d[line + i]
+        if c != want[i] { return c < want[i] }
+    }
+    false
+}
+
+fn key_begins(d: [u8], line: u64, want: [u8]) -> bool {
+    line + want.len() <= d.len() && d[line..(line + want.len())] == want
+}
+
+/// Better suggestions first: an exact match, then common words, then short ones.
+fn better(a: Suggestion, b: Suggestion) -> bool {
+    if a.rank != b.rank { return a.rank < b.rank }
+    a.word.len() + a.reading.len() < b.word.len() + b.reading.len()
+}
+
+/// The first line whose key is not before `want`.
+fn first_line(d: [u8], want: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi = d.len()
+    while lo < hi {
+        let line = line_start(d, (lo + hi) / 2)
+        if key_before(d, line, want) {
+            lo = std.bytes.find_byte(d, line, d.len(), '\n') + 1
+        } else { hi = line }
+    }
+    lo
+}
+
+fn collect(d: [u8], typed: str, limit: u64, mut best: Vec<Suggestion>) {
+    if typed == "" { return }
+    let want: [u8] = typed
+    let at = first_line(d, want)
+    while at < d.len() && key_begins(d, at, want) {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let t1 = std.bytes.find_byte(d, at, end, '\t')
+        let t2 = std.bytes.find_byte(d, t1 + 1, end, '\t')
+        let t3 = std.bytes.find_byte(d, t2 + 1, end, '\t')
+        if t3 >= end { at = end + 1; continue }
+        let rank: u64 = 0
+        for i in (t3 + 1)..end { if d[i] >= '0' && d[i] <= '9' { rank = rank * 10 + (d[i] - '0').to_u64() } }
+        rank += 1
+        // An exact match counts as twice as common, so it leads without crowding out longer words.
+        if t1 - at == want.len() { rank = std.num.min(rank, 99) / 2 }
+        at = end + 1
+        // Most lines lose on rank alone, so check that before building any text.
+        if best.len() >= limit && rank > best[best.len() - 1].rank { continue }
+        let s = Suggestion {
+            word: std.bytes.to_str(d[(t1 + 1)..t2]) ?? "", reading: std.bytes.to_str(d[(t2 + 1)..t3]) ?? "", rank
+        }
+        if best.any({ x => x.word == s.word }) { continue }
+        let ix = best.len()
+        while ix > 0 && better(s, best[ix - 1]) { ix -= 1 }
+        best.push(move s)
+        for k in 0..(best.len() - 1 - ix) { let last = best.len() - 1; best.swap(last - k, last - k - 1) }
+        best.truncate(limit)
+    }
+}
+
+/// Up to `limit` words that begin with what has been typed, in kanji, kana or romaji.
+pub fn suggest(words: [u8], typed: str, limit: u64) -> Vec<Suggestion> {
+    let best: Vec<Suggestion> = []
+    let folded = ""
+    let ascii = true
+    for ch in typed.trim().chars() {
+        let c: u32 = ch
+        if c > 127 { ascii = false }
+        folded.push_scalar(to_hiragana(c))
+    }
+    if ascii { folded = romaji_to_kana(typed) }
+    collect(words, folded, limit, mut best)
+    if !ascii && folded != typed.trim() { collect(words, typed.trim(), limit, mut best) }
+    best
+}
+
+const ROMAJI: str = "a あ i い u う e え o お ka か ki き ku く ke け ko こ ga が gi ぎ gu ぐ ge げ go ご sa さ shi し si し su す se せ so そ za ざ ji じ zi じ zu ず ze ぜ zo ぞ ta た chi ち ti ち tsu つ tu つ te て to と da だ di ぢ du づ de で do ど na な ni に nu ぬ ne ね no の ha は hi ひ fu ふ hu ふ he へ ho ほ ba ば bi び bu ぶ be べ bo ぼ pa ぱ pi ぴ pu ぷ pe ぺ po ぽ ma ま mi み mu む me め mo も ya や yu ゆ yo よ ra ら ri り ru る re れ ro ろ wa わ wo を nn ん vu ゔ kya きゃ kyu きゅ kyo きょ gya ぎゃ gyu ぎゅ gyo ぎょ sha しゃ shu しゅ sho しょ she しぇ sya しゃ syu しゅ syo しょ ja じゃ ju じゅ jo じょ je じぇ jya じゃ jyu じゅ jyo じょ zya じゃ zyu じゅ zyo じょ cha ちゃ chu ちゅ cho ちょ che ちぇ tya ちゃ tyu ちゅ tyo ちょ nya にゃ nyu にゅ nyo にょ hya ひゃ hyu ひゅ hyo ひょ bya びゃ byu びゅ byo びょ pya ぴゃ pyu ぴゅ pyo ぴょ mya みゃ myu みゅ myo みょ rya りゃ ryu りゅ ryo りょ fa ふぁ fi ふぃ fe ふぇ fo ふぉ - ー"
+
+/// Romaji as hiragana. A half-typed syllable at the end is left off, and anything that isn't romaji
+/// gives an empty result.
+pub fn romaji_to_kana(typed: str) -> str {
+    let table = ROMAJI.split(" ")
+    let s = std.text.ascii_lower_str(typed.trim())
+    let b: [u8] = s
+    for x in b { if x > 127 { return "" } }
+    let out = ""
+    let at: u64 = 0
+    while at < b.len() {
+        let hit = false
+        for n in [3u64, 2, 1] {
+            if hit || at + n > b.len() { continue }
+            let part = s[at..(at + n)]
+            for i in 0..(table.len() / 2) {
+                if table[i * 2] == part { out.push(table[i * 2 + 1]); at += n; hit = true; break }
+            }
+        }
+        if hit { continue }
+        let c = b[at]
+        let next: u8 = if at + 1 < b.len() { b[at + 1] } else { 0 }
+        if c == 'n' && next != 0 && next != 'y' { out.push("ん"); at += if next == '\'' { 2 } else { 1 }; continue }
+        if c == next && c >= 'a' && c <= 'z' { out.push("っ"); at += 1; continue }
+        // The start of a syllable still being typed.
+        if b.len() - at <= 2 && c >= 'a' && c <= 'z' { return out }
+        return ""
+    }
+    out
+}

@@ -1,0 +1,290 @@
+/// Sets an entry's text on the page: rows left to right, or columns right to left.
+namespace jibiki
+
+pub struct Mark { x: f32, y: f32, w: f32, text: str, look: Look, size: f32, link: bool, bold: bool }
+
+/// A custom character or picture, as a square of `size`.
+@derive(Copy)
+pub struct Pic { x: f32, y: f32, size: f32, gaiji: u64, picture: u64 }
+
+/// Half-width custom characters are mostly accented letters.
+pub fn Pic.width(p: Pic) -> f32 { if p.gaiji & HALF > 0 { p.size * 0.5 } else { p.size } }
+
+pub struct Page {
+    marks: Vec<Mark> = []
+    strokes: Vec<ui.Rect> = []
+    rules: Vec<f32> = []
+    pics: Vec<Pic> = []
+    blocks: Vec<Block> = []
+    /// Every character in reading order, and the text they copy as.
+    cells: Vec<Cell> = []
+    text: str = ""
+    height: f32 = 0.0
+}
+
+/// Character widths as a share of the type size, asked from the window's font once each.
+pub struct Widths { host: u64, face: u64, known: Map<u32, f32> }
+
+pub fn is_wide(c: u32) -> bool {
+    (c >= 0x3000 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe30 && c <= 0xfe4f) || (c >= 0xff01 && c <= 0xff60) || c >= 0x20000 ||
+        // Dashes, leaders, arrows, circled numbers and shapes take a full square in Japanese text.
+        (c >= 0x2014 && c <= 0x2026) || (c >= 0x2190 && c <= 0x21ff) || (c >= 0x2460 && c <= 0x27bf)
+}
+
+fn Widths.of(mut w: Widths, c: u32) -> f32 needs { ui.WindowHost } {
+    if is_wide(c) { return 1.0 }
+    if w.known.contains(c) { return w.known.get(c) ?? 0.5 }
+    let ch = ""
+    ch.push_scalar(c)
+    let stops: Vec<u64> = [0, ch.len()]
+    let xs: Vec<f32> = []
+    // The window's own field_offsets only works on macOS. This one covers every system.
+    let ok = ui.host_field_offsets(w.host, std.bytes.of_str(ch), 100.0, w.face, stops, mut xs)
+    let em: f32 = if ok != 0 && xs[1] > 0.0 && xs[1] < 200.0 { xs[1] / 100.0 } else { 0.5 }
+    w.known.insert(c, em)
+    em
+}
+
+/// Marks that may hang past the edge instead of starting a new line.
+fn may_hang(c: u32) -> bool { has_char("、。，．」』）】〕〉》］｝,.)]", c) }
+
+fn opens(c: u32) -> bool { has_char("「『（【〔〈《［｛", c) }
+
+fn has_char(s: str, c: u32) -> bool {
+    for ch in s.chars() { if ch == c { return true } }
+    false
+}
+
+fn size_of(look: Look, base: f32) -> f32 {
+    match look { .Head => base * 1.4, .Small => base * 0.72, .Body => base }
+}
+
+/// The first line is the headword line, so all of it is set large unless it runs on like a sentence.
+fn look_at(e: Entry, line: u64, s: Span) -> Look {
+    if s.look is .Small || line > 0 { return if s.look is .Head { .Body } else { s.look } }
+    let n: u64 = 0
+    for x in e.lines[0].spans { n += x.text.len() }
+    if n < 120 { .Head } else { s.look }
+}
+
+/// How many characters of a sense number like （１） or ① open this text.
+pub fn number_len(s: str) -> u64 {
+    let n: u64 = 0
+    for ch in s.chars() {
+        let c: u32 = ch
+        n += 1
+        if n == 1 && ((c >= 0x2460 && c <= 0x24ff) || (c >= 0x2776 && c <= 0x2793)) { return 1 }
+        if n == 1 && c != 0xff08 && c != 0x28 { return 0 }
+        if n > 1 && (c == 0xff09 || c == 0x29) { return if n > 2 { n } else { 0 } }
+        if n > 4 || (n > 1 && !((c >= 0x30 && c <= 0x39) || (c >= 0xff10 && c <= 0xff19))) { return 0 }
+    }
+    0
+}
+
+/// Whether to print this character in bold gothic: the kana of a headword outside its brackets,
+/// and the numbers that open a definition.
+fn heavy(look: Look, c: u32, listed: bool, numbered: bool) -> bool {
+    if look is .Head { is_kana(c) && !listed } else { numbered }
+}
+
+fn indent_of(line: Line, base: f32) -> f32 {
+    if line.indent > 1 { (std.num.min(line.indent, 5) - 1).to_f32() * base * 0.5 } else { 0.0 }
+}
+
+pub fn set_rows(e: Entry, width: f32, base: f32, mut w: Widths) -> Page needs { ui.WindowHost } {
+    let p = Page {}
+    let y: f32 = 0.0
+    for n in 0..e.lines.len() {
+        let line = e.lines[n]
+        let left = indent_of(line, base)
+        let x = left
+        let pitch = base * if n == 0 { 2.1 } else { 1.8 }
+        let begun = y
+        let listed = false
+        if n > 0 { p.text.push("\n") }
+        for s in line.spans {
+            let look = look_at(e, n, s)
+            let size = size_of(look, base)
+            // Every size sits on the same baseline.
+            let top = (pitch - size * 1.45) * 0.5 + (if look is .Small { base * 0.1 } else { 0.0 })
+            if s.gaiji > 0 || s.picture > 0 {
+                let side = if s.picture > 0 { base * 1.5 } else { size }
+                if x + side > width { x = left; y += pitch }
+                let pic = Pic { x, y: y + (pitch - side) * 0.5, size: side, gaiji: s.gaiji, picture: s.picture }
+                p.pics.push(pic)
+                let from = p.text.len()
+                if s.gaiji > 0 { p.text.push("〓") }
+                p.cells.push(Cell { at: ui.Rect.new(x, y, pic.width(), pitch), from, to: p.text.len(), line: n, link: s.link })
+                x += pic.width()
+                continue
+            }
+            let chars: Vec<u32> = []
+            for ch in s.text.chars() { let c: u32 = ch; chars.push(c) }
+            let run = Mark { x, y: y + top, w: 0.0, text: "", look, size, link: s.link > 0, bold: false }
+            let number = if x == left { number_len(s.text) } else { 0 }
+            // Small kana is a reading, and copies in brackets.
+            let reading = s.reading()
+            for i in 0..chars.len() {
+                let c = chars[i]
+                let from = p.text.len()
+                if reading && i == 0 { p.text.push("（") }
+                p.text.push_scalar(c)
+                if reading && i + 1 == chars.len() { p.text.push("）") }
+                let cw = w.of(c) * size
+                let need = cw
+                if !is_wide(c) && c != 32 && (i == 0 || is_wide(chars[i - 1]) || chars[i - 1] == 32) {
+                    // Keep a Latin word whole when it fits on a line of its own.
+                    let k = i + 1
+                    while k < chars.len() && !is_wide(chars[k]) && chars[k] != 32 { need += w.of(chars[k]) * size; k += 1 }
+                    if need > width - left { need = cw }
+                }
+                if opens(c) { need += size }
+                let full = x + need > width + 0.5 && !(may_hang(c) && x + cw <= width + size + 0.5)
+                if full && x > left {
+                    p.place(mut run)
+                    x = left
+                    y += pitch
+                    run.x = x
+                    run.y = y + top
+                    if c == 32 { continue }
+                }
+                if c == 0x3010 { listed = true }
+                let bold = heavy(look, c, listed, i < number)
+                if bold != run.bold {
+                    p.place(mut run)
+                    run.x = x
+                    run.bold = bold
+                }
+                run.text.push_scalar(c)
+                run.w += cw
+                p.cells.push(Cell { at: ui.Rect.new(x, y, cw, pitch), from, to: p.text.len(), line: n, link: s.link })
+                x += cw
+            }
+            p.place(mut run)
+        }
+        y += pitch
+        p.blocks.push(Block { line: n, at: ui.Rect.new(-10.0, begun, width + 20.0, y - begun) })
+        if n == 0 { y += base * 0.25 }
+    }
+    p.height = y
+    p
+}
+
+/// Moves the finished run onto the page and leaves `run` empty.
+fn Page.place(mut p: Page, mut run: Mark) {
+    if run.text == "" { return }
+    p.marks.push(Mark { x: run.x, y: run.y, w: run.w, text: std.mem.take(mut run.text), look: run.look, size: run.size, link: run.link, bold: run.bold })
+    run.w = 0.0
+}
+
+/// The upright form of a character that changes in vertical text, or 0 to draw it as a stroke.
+pub fn upright(c: u32) -> u32 {
+    let from = "、。，．：；！？（）｛｝〔〕【】《》〈〉「」『』［］…‥→←＝"
+    let to = "︑︒︐︒︓︔！？︵︶︷︸︹︺︻︼︽︾︿﹀﹁﹂﹃﹄﹇﹈︙︰↓↑‖"
+    if has_char("ー‐－―—–〜～-−", c) { return 0 }
+    let ix: u64 = 0
+    for ch in from.chars() {
+        if ch == c {
+            let k: u64 = 0
+            for t in to.chars() { if k == ix { return t }; k += 1 }
+        }
+        ix += 1
+    }
+    c
+}
+
+fn is_alnum(c: u32) -> bool { (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) }
+
+fn is_small_kana(c: u32) -> bool { has_char("ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ", c) }
+
+/// Columns read right to left. When a row of columns is full the text carries on in the next tier
+/// below, the way a printed dictionary stacks its columns.
+pub fn set_columns(e: Entry, width: f32, tier: f32, base: f32, mut w: Widths) -> Page needs { ui.WindowHost } {
+    let p = Page {}
+    let pitch = base * 1.75
+    let gap = base * 1.6
+    let top: f32 = 0.0
+    let x = width - pitch * 1.25
+    let lowest: f32 = 0.0
+    let longest: f32 = 0.0
+    for n in 0..e.lines.len() {
+        let line = e.lines[n]
+        let start = indent_of(line, base)
+        let y = start
+        let edge = x + pitch
+        let listed = false
+        if n > 0 { p.text.push("\n") }
+        for s in line.spans {
+            let look = look_at(e, n, s)
+            let size = size_of(look, base)
+            let chars: Vec<u32> = []
+            for ch in s.text.chars() { let c: u32 = ch; chars.push(c) }
+            let reading = s.reading()
+            if s.gaiji > 0 || s.picture > 0 { chars.push(0) }
+            let number = if y == start { number_len(s.text) } else { 0 }
+            let i: u64 = 0
+            while i < chars.len() {
+                if chars[i] == 0x3010 { listed = true }
+                let c = if chars[i] == 0x3000 { 32 } else { chars[i] }
+                // Two digits or letters stand side by side in one cell. Longer runs stand one below another.
+                let k = i
+                while k < chars.len() && is_alnum(chars[k]) { k += 1 }
+                let pair = k - i == 2 && (i == 0 || !is_alnum(chars[i - 1]))
+                let from = p.text.len()
+                if reading && i == 0 { p.text.push("（") }
+                if c != 0 { p.text.push_scalar(chars[i]) } else if s.gaiji > 0 { p.text.push("〓") }
+                if pair { p.text.push_scalar(chars[i + 1]) }
+                if reading && i + 1 == chars.len() { p.text.push("）") }
+                let cell = if c == 32 { size * 0.35 } else { size }
+                let need = if opens(c) { cell * 2.0 } else { cell }
+                if y + need > tier + 0.5 && y > start && !(may_hang(c) && y <= tier + 0.5) {
+                    x -= pitch
+                    y = start
+                    if x < 0.0 {
+                        p.blocks.push(Block { line: n, at: ui.Rect.new(x + pitch, top - 6.0, edge - x - pitch, tier + 12.0) })
+                        edge = width
+                        p.rules.push(top + tier + gap * 0.5)
+                        top += tier + gap
+                        x = width - pitch
+                    }
+                    if c == 32 { i += 1; continue }
+                }
+                let left = x + (pitch - size) * 0.5
+                p.cells.push(Cell { at: ui.Rect.new(x, top + y, pitch, cell), from, to: p.text.len(), line: n, link: s.link })
+                if c == 0 {
+                    p.pics.push(Pic { x: left, y: top + y, size, gaiji: s.gaiji, picture: s.picture })
+                } else if c != 32 {
+                    let full = if c > 32 && c < 127 && c != 0x2d { c + 0xfee0 } else { c }
+                    // A point inside a number becomes a centred dot.
+                    let shape = if c == 0x2e && i > 0 && is_alnum(chars[i - 1]) && i + 1 < chars.len() && is_alnum(chars[i + 1]) { 0x30fb } else { upright(full) }
+                    if shape == 0 {
+                        let short = c == 0x2010 || c == 0x2d
+                        let len = size * if short { 0.4 } else { 0.84 }
+                        p.strokes.push(ui.Rect.new(left + size * 0.47, top + y + (size - len) * 0.5, size * 0.07, len))
+                    } else {
+                        let text = ""
+                        text.push_scalar(if pair { c } else { shape })
+                        if pair { text.push_scalar(chars[i + 1]) }
+                        let nudge = if is_small_kana(c) { size * 0.1 } else { 0.0 }
+                        p.marks.push(Mark { x: left + nudge, y: top + y - size * 0.225 - nudge, w: size, text, look, size, link: s.link > 0, bold: heavy(look, c, listed, i < number) })
+                    }
+                }
+                y += cell
+                if y > longest { longest = y }
+                i += if pair { 2 } else { 1 }
+            }
+        }
+        p.blocks.push(Block { line: n, at: ui.Rect.new(x, top - 6.0, edge - x, tier + 12.0) })
+        lowest = top + tier
+        x -= pitch * if n == 0 { 1.25 } else { 1.0 }
+        if x < 0.0 && n + 1 < e.lines.len() {
+            p.rules.push(top + tier + gap * 0.5)
+            top += tier + gap
+            x = width - pitch
+        }
+    }
+    // A short entry only takes the room it needs.
+    p.height = if top == 0.0 { longest + base * 0.4 } else { lowest }
+    if top == 0.0 { for i in 0..p.blocks.len() { p.blocks[i].at.h = p.height + 6.0 } }
+    p
+}

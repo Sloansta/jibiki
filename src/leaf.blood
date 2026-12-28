@@ -1,0 +1,160 @@
+/// The parts of a printed dictionary around the text: cover, running head, thumb index, title page.
+namespace jibiki
+
+pub const HEAD_H: f32 = 44.0
+pub const THUMB_W: f32 = 38.0
+pub const PLATE_W: f32 = 68.0
+
+/// The kana syllabary the way it is cut into the edge of a dictionary, with every kana in each row.
+const ROWS: [str; 10] = [
+    "あいうえおぁぃぅぇぉゔ", "かきくけこがぎぐげごゕゖ", "さしすせそざじずぜぞ", "たちつてとだぢづでどっ", "なにぬねの"
+    "はひふへほばびぶべぼぱぴぷぺぽ", "まみむめも", "やゆよゃゅょ", "らりるれろ", "わをんゐゑゎ"
+]
+
+/// Which row of the thumb index a word's reading falls under.
+pub fn thumb_of(reading: str) -> Option<u64> {
+    for ch in reading.chars() {
+        let c = to_hiragana(ch)
+        for i in 0..ROWS.len() { if has_char(ROWS[i], c) { return .Some(i) } }
+        return .None
+    }
+    .None
+}
+
+/// How many of a row's kana are printed on their own. Voiced and small ones are filed with these.
+pub fn row_len(row: u64) -> u64 { if row == 7 || row == 9 { 3 } else { 5 } }
+
+pub fn row_kana(row: u64, n: u64) -> str {
+    let out = ""
+    if row >= ROWS.len() { return out }
+    let i: u64 = 0
+    for ch in ROWS[row].chars() {
+        if i == n { out.push_scalar(ch); return out }
+        i += 1
+    }
+    out
+}
+
+/// Where a tab leads: the row's first kana, and the next one along each time it is pressed again.
+pub fn thumb_kana(row: u64, now: str) -> str {
+    for i in 0..row_len(row) { if i + 1 < row_len(row) && row_kana(row, i) == now { return row_kana(row, i + 1) } }
+    row_kana(row, 0)
+}
+
+/// Each dictionary gets the colour of its own cloth, picked from its title so it never changes.
+pub fn cloth(title: str) -> ui.Color {
+    let dyes: [u32; 8] = [0x24406b, 0x8f2434, 0x3d5c3c, 0x6e4524, 0x583a70, 0x35505a, 0x80601a, 0x73382a]
+    let n: u64 = 7
+    for ch in title.chars() { let c: u32 = ch; n = (n * 31 + c.to_u64()) % 1_000_003 }
+    solid(dyes[n % dyes.len()])
+}
+
+/// The same palette for things that sit on the cover: foil lettering on cloth.
+pub fn Paint.on_cover(c: Paint) -> Paint { Paint { paper: c.cover, ink: c.foil, ..c } }
+
+/// One character in the middle of a square.
+fn stamp(mut v: ui.View<Msg>, text: str, x: f32, y: f32, size: f32, face: u8, color: ui.Color) {
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(x, y - size * 0.225, size * 1.3, size * 1.45), color, font: ui.Font.sized(size, face) })
+}
+
+fn frame(mut v: ui.View<Msg>, at: ui.Rect, wide: f32, color: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.clear(), border_w: wide, border_color: color })
+}
+
+/// The title in foil, pressed into the cover.
+pub fn plate(mut v: ui.View<Msg>, c: Paint) {
+    v.stack("plate", ui.Box { w: .Fixed(PLATE_W), h: .Fixed(42.0) }) { mut v =>
+        frame(mut v, ui.Rect.new(0.0, 0.0, PLATE_W, 42.0), 1.0, c.foil)
+        frame(mut v, ui.Rect.new(3.0, 3.0, PLATE_W - 6.0, 36.0), 1.0, ui.Color { a: 0.45, ..c.foil })
+        stamp(mut v, "字", 10.0, 10.0, 22.0, MINCHO_BOLD, c.foil)
+        stamp(mut v, "引", 36.0, 10.0, 22.0, MINCHO_BOLD, c.foil)
+    }
+}
+
+/// The shadow where the page runs into the binding, and the ribbon that hangs out of it.
+pub fn binding(mut v: ui.View<Msg>, c: Paint) {
+    for i in 0..7 {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(i.to_f32() * 3.0, 0.0, 3.0, 4000.0), fill: ui.Color.from_rgb(0x000000, 0.075 - i.to_f32() * 0.0105) })
+    }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(18.0, 0.0, 11.0, 70.0), fill: c.button })
+    // The end is cut to two points.
+    for i in 0..5 {
+        let w = 5.0 - i.to_f32()
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(18.0, 70.0 + i.to_f32(), w, 1.0), fill: c.button })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(29.0 - w, 70.0 + i.to_f32(), w, 1.0), fill: c.button })
+    }
+}
+
+/// The line at the top of the page naming the word it is open at, over a thick and a thin rule.
+pub fn running_head(mut v: ui.View<Msg>, c: Paint, s: App) {
+    v.row("head", ui.Box { h: .Fixed(HEAD_H - 5.0), gap: 6.0, align: .End, pad: ui.Insets { left: PAGE_PAD, top: 0.0, right: PAGE_PAD, bottom: 4.0, specified: true } }) { mut v =>
+        let kana = v.style(words_style(16.0, GOTHIC_BOLD, c.ink))
+        let word = v.style(words_style(16.0, MINCHO, c.ink))
+        let small = v.style(words_style(13.0, GOTHIC, c.soft))
+        if s.head_kana != "" { v.text("kana", s.head_kana, kana) }
+        let leafing = s.open_book() is .Some(_)
+        // While leafing it names the first and last word on the page, like the corners of a printed one.
+        if s.head_word != "" && s.head_word != s.head_kana {
+            if leafing { v.text("to", "–", word); v.text("last", s.head_word, kana) } else { v.text("word", "【${s.head_word}】", word) }
+        }
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        if leafing { turn_buttons(mut v, c, s); return }
+        let n: u64 = 0
+        for x in s.found.shown { if s.only is .None || s.only == .Some(x.book) { n += 1 } }
+        if n > 0 { v.text("n", if n == 1 { "1 entry" } else { "$n entries" }, small) }
+    }
+    v.stack("rules", ui.Box { h: .Fixed(5.0), pad: ui.Insets.xy(PAGE_PAD, 0.0) }) { mut v =>
+        let ink = v.style(ui.Style { bg: .Some(c.ink) })
+        v.col("two", ui.Box { h: .Fixed(5.0), gap: 2.0 }) { mut v =>
+            v.rect("thick", ui.Box { h: .Fixed(2.0), style: ink })
+            v.rect("thin", ui.Box { h: .Fixed(1.0), style: ink })
+        }
+    }
+}
+
+pub fn turn_buttons(mut v: ui.View<Msg>, c: Paint, s: App) {
+    if s.turn_back is .Some(_) { chip(mut v, c, "back", "Previous page", false, Msg.Turn { on: false }) }
+    if s.turn_on is .Some(_) { chip(mut v, c, "on", "Next page", false, Msg.Turn { on: true }) }
+}
+
+/// The index cut into the fore-edge. The row the current word belongs to is printed solid.
+pub fn thumbs(mut v: ui.View<Msg>, c: Paint, s: App) {
+    let edge = v.style(ui.Style { bg: .Some(c.edge) })
+    let here = thumb_of(s.head_kana)
+    v.col("thumbs", ui.Box { w: .Fixed(THUMB_W), h: .Fill, gap: 2.0, style: edge }) { mut v =>
+        for i in 0..ROWS.len() {
+            let on = here == .Some(i)
+            let tab = v.style(ui.Style {
+                bg: .Some(if on { c.ink } else { c.tint(0.09) }), hover_bg: .Some(if on { c.ink } else { c.tint(0.16) }), pressed_bg: .Some(if on { c.ink } else { c.tint(0.24) })
+                radii: .Some(ui.CornerRadii { tl: 5.0, tr: 0.0, br: 0.0, bl: 5.0 })
+            })
+            v.col_ix(i, ui.Box { h: .Fill, align: .Center, justify: .Center, style: tab }) { mut v =>
+                v.on_click(Msg.Thumb { row: i })
+                let st = v.style(words_style(17.0, GOTHIC_BOLD, if on { c.paper } else { c.soft }))
+                v.text("kana", thumb_kana(i, ""), st)
+            }
+        }
+    }
+}
+
+/// What the book shows before anything is looked up: its title page.
+pub fn title_page(mut v: ui.View<Msg>, c: Paint) {
+    v.col("title", ui.Box { gap: 14.0, align: .Center, pad: ui.Insets.xy(0.0, 12.0) }) { mut v =>
+        v.stack("sheet", ui.Box { w: .Fixed(250.0), h: .Fixed(330.0) }) { mut v =>
+            frame(mut v, ui.Rect.new(0.0, 0.0, 250.0, 330.0), 3.0, c.ink)
+            frame(mut v, ui.Rect.new(7.0, 7.0, 236.0, 316.0), 1.0, c.ink)
+            stamp(mut v, "字", 78.0, 50.0, 94.0, MINCHO_BOLD, c.ink)
+            stamp(mut v, "引", 78.0, 158.0, 94.0, MINCHO_BOLD, c.ink)
+            // Each reading sits beside its own character.
+            stamp(mut v, "じ", 182.0, 89.0, 17.0, GOTHIC_BOLD, c.ink)
+            stamp(mut v, "び", 182.0, 180.0, 17.0, GOTHIC_BOLD, c.ink)
+            stamp(mut v, "き", 182.0, 212.0, 17.0, GOTHIC_BOLD, c.ink)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(26.0, 266.0, 36.0, 36.0), fill: c.button, radius: 3.0 })
+            stamp(mut v, "引", 31.0, 271.0, 26.0, MINCHO_BOLD, solid(0xfdf6e6))
+        }
+        let small = v.style(words_style(15.0, GOTHIC, c.soft))
+        v.text("how", "Type a word above. Kanji, kana and romaji all work.", small)
+        v.text("leaf", "Press a kana on the right edge to leaf through a dictionary.", small)
+        v.text("clip", "Turn the clipboard on and any word you copy while reading is looked up here.", small)
+    }
+}

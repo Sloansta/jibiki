@@ -1,0 +1,172 @@
+/// Reads a dictionary's HONMON file, whichever way it was packed.
+namespace jibiki
+
+pub struct BadBook { why: str }
+
+@derive(Copy, Eq, Show)
+pub enum Packing { Plain, Ebz, Huffman }
+
+/// One node of the EPWING code tree. `kind`: 0 ends the page, 1 is a byte, 2 is a character, 3 branches.
+@derive(Copy)
+struct Node { kind: u8, value: u32 = 0, freq: u32 = 0, left: u32 = 0, right: u32 = 0 }
+
+pub struct Source {
+    path: str
+    packing: Packing
+    slice: u64 = 2048
+    width: u64 = 0
+    size: u64 = 0
+    pages_at: u64 = 0
+    nodes: Vec<Node> = []
+}
+
+/// Big-endian number of `n` bytes at `at`; reading past the end gives zero bytes.
+pub fn be(b: [u8], at: u64, n: u64) -> u64 {
+    let r: u64 = 0
+    for i in at..(at + n) {
+        r = (r << 8) | (if i < b.len() { b[i].to_u64() } else { 0 })
+    }
+    r
+}
+
+/// Reads up to `len` bytes; the result is shorter at the end of the file.
+fn read_raw(fd: std.os.Fd, at: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { BadBook } {
+    let out = std.bytes.Bytes.with_capacity(len)
+    try { let _ = std.sys.Fs.read_at(fd, at, len, mut out)? } catch {
+        std.sys.IoError { path, .. } => fail BadBook { why: "could not read $path" }
+    }
+    out
+}
+
+pub fn open_file(path: str) -> std.os.Fd from {} needs { std.sys.Fs } fails { BadBook } {
+    try { std.sys.Fs.open(path, .Read)? } catch {
+        std.sys.IoError { .. } => fail BadBook { why: "could not open $path" }
+    }
+}
+
+pub fn Source.open(path: str) -> Source needs { std.sys.Fs } fails { BadBook } {
+    let fd = open_file(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = read_raw(fd, 0, 22)?
+    let h = head.view_of()
+    let lower = std.text.ascii_lower_str(path)
+    if h.len() >= 22 && h[0..5] == b"EBZip"[..] {
+        let level = (h[5] & 15).to_u64()
+        if level > 5 { fail BadBook { why: "unknown ebz level in $path" } }
+        let size = be(h, 9, 5)
+        let width: u64 = if size < 65_536 { 2 } else if size < 16_777_216 { 3 } else if size < 4_294_967_296 { 4 } else { 5 }
+        Source { path: path.clone(), packing: .Ebz, slice: 2048 << level, width, size }
+    } else if lower.ends_with("honmon2") {
+        open_huffman(path, fd, h)?
+    } else {
+        Source { path: path.clone(), packing: .Plain }
+    }
+}
+
+/// Builds the code tree. Ties have to break in exactly this order or every code comes out wrong.
+fn open_huffman(path: str, fd: std.os.Fd, h: [u8]) -> Source needs { std.sys.Fs } fails { BadBook } {
+    let table_at = be(h, 8, 4)
+    let table_len = be(h, 12, 4)
+    if table_len < 512 || table_len > 262_144 { fail BadBook { why: "unknown compression in $path" } }
+    let raw = read_raw(fd, table_at, table_len)?
+    let t = raw.view_of()
+    let wide = (table_len - 512) / 4
+    let nodes: Vec<Node> = []
+    for i in 0..wide {
+        nodes.push(Node { kind: 2, value: be(t, i * 4, 2).to_u32(), freq: be(t, i * 4 + 2, 2).to_u32() })
+    }
+    for i in 0..256 {
+        nodes.push(Node { kind: 1, value: i.to_u32(), freq: be(t, wide * 4 + i * 2, 2).to_u32() })
+    }
+    nodes.push(Node { kind: 0, freq: 1 })
+    let leaves = nodes.len()
+    for i in 0..(leaves - 1) {
+        let best = i
+        for j in (i + 1)..leaves {
+            if nodes[best].freq < nodes[j].freq { best = j }
+        }
+        nodes.swap(i, best)
+    }
+    for _ in 1..leaves {
+        let (a, fa) = take_least(mut nodes)
+        let (b, fb) = take_least(mut nodes)
+        nodes.push(Node { kind: 3, left: a, right: b, freq: fa + fb })
+    }
+    Source { path: path.clone(), packing: .Huffman, pages_at: be(h, 0, 4), nodes: move nodes }
+}
+
+fn take_least(mut nodes: Vec<Node>) -> (u32, u32) {
+    let at: u64 = 0
+    let least: u32 = 0
+    for i in 0..nodes.len() {
+        let f = nodes[i].freq
+        if f > 0 && (least == 0 || f <= least) {
+            least = f
+            at = i
+        }
+    }
+    nodes[at].freq = 0
+    (at.to_u32(), least)
+}
+
+fn Source.block(s: Source, fd: std.os.Fd, ix: u64) -> Vec<u8> needs { std.sys.Fs } fails { BadBook } {
+    match s.packing {
+        .Plain => read_raw(fd, ix * 2048, 2048)?.view_of().to_vec()
+        .Ebz => {
+            let ends = read_raw(fd, 22 + ix * s.width, s.width * 2)?
+            let from = be(ends.view_of(), 0, s.width)
+            let to = be(ends.view_of(), s.width, s.width)
+            if to <= from || to - from > s.slice { return [] }
+            let packed = read_raw(fd, from, to - from)?
+            if to - from == s.slice { return packed.view_of().to_vec() }
+            try {
+                std.compress.deflate.inflate_zlib(packed.view_of(), std.compress.deflate.Options { max_out: s.slice })?
+            } catch {
+                _ => fail BadBook { why: "damaged data in ${s.path}" }
+            }
+        }
+        .Huffman => {
+            let entry = read_raw(fd, s.pages_at + ix / 16 * 36, 36)?
+            let e = entry.view_of()
+            if e.len() < 36 { return [] }
+            let packed = read_raw(fd, be(e, 0, 4) + be(e, 4 + ix % 16 * 2, 2), 6144)?
+            unpack(s.nodes, packed.view_of())
+        }
+    }
+}
+
+fn unpack(nodes: Vec<Node>, d: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(2048)
+    let bit: u64 = 0
+    let root = nodes.len() - 1
+    while out.len() < 2048 {
+        let at = root
+        while nodes[at].kind == 3 {
+            if bit / 8 >= d.len() { return out }
+            let one = (d[bit / 8] >> (7 - bit % 8).to_u8()) & 1
+            at = (if one == 1 { nodes[at].left } else { nodes[at].right }).to_u64()
+            bit += 1
+        }
+        let n = nodes[at]
+        if n.kind == 0 { break }
+        if n.kind == 2 { out.push((n.value >> 8).to_u8()) }
+        if out.len() < 2048 { out.push((n.value & 255).to_u8()) }
+    }
+    while out.len() < 2048 { out.push(0) }
+    out
+}
+
+/// `len` bytes from `at` in the unpacked text, shorter only at the end of the book.
+pub fn Source.read(s: Source, fd: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { BadBook } {
+    if s.packing is .Plain { return read_raw(fd, at, len)?.view_of().to_vec() }
+    let out = Vec.with_capacity<u8>(len)
+    while out.len() < len {
+        let pos = at + out.len()
+        let block = s.block(fd, pos / s.slice)?
+        let from = pos % s.slice
+        if from >= block.len() { break }
+        let to = std.num.min(block.len(), from + (len - out.len()))
+        out.push_bytes(block.view_of()[from..to])
+    }
+    out
+}

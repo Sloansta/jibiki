@@ -1,0 +1,110 @@
+/// Turns the dictionaries' JIS character codes into text and back.
+namespace jibiki
+
+pub struct Jis { to_char: Vec<u32>, from_char: Map<u32, u16> }
+
+pub fn Jis.new() -> Jis {
+    let to_char = Vec.with_capacity<u32>(8648)
+    let from_char: Map<u32, u16> = Map.new()
+    for row in 0..JIS_ROWS.len() {
+        for ch in JIS_ROWS[row].chars() {
+            let cell = to_char.len() % 94
+            let c: u32 = ch
+            to_char.push(c)
+            if c != 32 && !from_char.contains(c) {
+                from_char.insert(c, ((row + 33) * 256 + cell + 33).to_u16())
+            }
+        }
+    }
+    Jis { to_char: move to_char, from_char: move from_char }
+}
+
+/// The character for a two-byte code, or 0 when the code has none.
+pub fn Jis.char(j: Jis, code: u64) -> u32 {
+    let hi = code >> 8
+    let lo = code & 255
+    if hi < 33 || lo < 33 || lo > 126 { return 0 }
+    let at = (hi - 33) * 94 + lo - 33
+    if at >= j.to_char.len() { return 0 }
+    let c = j.to_char[at]
+    if c == 32 { 0 } else { c }
+}
+
+/// Full-width letters, digits and signs as their plain ASCII selves.
+pub fn half_width(c: u32) -> u32 {
+    if c >= 0xff01 && c <= 0xff5e { c - 0xfee0 } else if c == 0x3000 { 32 } else if c == 0xffe5 { 0xa5 } else { c }
+}
+
+pub fn is_kana(c: u32) -> bool { c >= 0x3041 && c <= 0x30ff }
+
+pub fn is_kanji(c: u32) -> bool {
+    (c >= 0x4e00 && c <= 0x9fff) || (c >= 0x3400 && c <= 0x4dbf) || c == 0x3005 || (c >= 0xf900 && c <= 0xfaff) || c >= 0x20000
+}
+
+pub fn is_japanese(s: str) -> bool {
+    for ch in s.chars() {
+        let c: u32 = ch
+        if is_kana(c) || is_kanji(c) { return true }
+    }
+    false
+}
+
+pub fn to_hiragana(c: u32) -> u32 { if c >= 0x30a1 && c <= 0x30f6 { c - 0x60 } else { c } }
+
+/// Search text as the character codes an "as written" index stores: capitals, full width, no spaces.
+pub fn Jis.written_key(j: Jis, s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c == 32 || c == 0x3000 { continue }
+        if c >= 97 && c <= 122 { c -= 32 }
+        if c >= 0xff41 && c <= 0xff5a { c -= 32 }
+        if c > 32 && c < 127 { c += 0xfee0 }
+        if j.from_char.get_view(c) is .Some(code) { out.push(code.to_owned()) } else { return [] }
+    }
+    out
+}
+
+/// Kana search text the way the kana index files it: plain hiragana, no voicing marks, small kana
+/// written large, and a long mark written as the vowel it lengthens.
+pub fn kana_key(codes: Vec<u16>) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(codes.len())
+    for raw in codes {
+        let c: u16 = if raw == 0x2574 { 0x2426 } else if raw == 0x2575 { 0x242b } else if raw == 0x2576 { 0x2431 }
+            else if raw >= 0x2521 && raw <= 0x2573 { raw - 0x100 } else { raw }
+        if c == 0x213c {
+            if out.len() > 0 { out.push(vowel_of(out[out.len() - 1])) }
+            continue
+        }
+        if c < 0x2421 || c > 0x2473 { continue }
+        let lo = c - 0x2400
+        let plain: u16 = if lo <= 0x29 && lo % 2 == 1 { lo + 1 }
+            else if lo >= 0x2b && lo <= 0x42 && lo % 2 == 0 { lo - 1 }
+            else if lo == 0x43 { 0x44 }
+            else if lo == 0x45 || lo == 0x47 || lo == 0x49 { lo - 1 }
+            else if lo >= 0x4f && lo <= 0x5d { 0x4f + (lo - 0x4f) / 3 * 3 }
+            else if lo == 0x63 || lo == 0x65 || lo == 0x67 { lo + 1 }
+            else if lo == 0x6e { 0x6f }
+            else { lo }
+        out.push(0x2400 + plain)
+    }
+    out
+}
+
+fn vowel_of(c: u16) -> u16 {
+    if c == 0x2473 { return c }
+    let lo = c - 0x2400
+    let row: u16 = if lo <= 0x2a { (lo - 0x22) / 2 }
+        else if lo <= 0x33 { (lo - 0x2b) / 2 }
+        else if lo <= 0x3d { (lo - 0x35) / 2 }
+        else if lo <= 0x44 { if lo == 0x3f { 0 } else if lo == 0x41 { 1 } else { 2 } }
+        else if lo <= 0x48 { if lo == 0x46 { 3 } else { 4 } }
+        else if lo <= 0x4e { lo - 0x4a }
+        else if lo <= 0x5d { (lo - 0x4f) / 3 }
+        else if lo <= 0x62 { lo - 0x5e }
+        else if lo <= 0x68 { if lo == 0x64 { 0 } else if lo == 0x66 { 2 } else { 4 } }
+        else if lo <= 0x6d { lo - 0x69 }
+        else if lo == 0x6f { 0 }
+        else { 4 }
+    0x2422 + row * 2
+}

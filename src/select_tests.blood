@@ -1,0 +1,79 @@
+namespace jibiki
+
+/// Two definitions of 10 x 20 squares, five characters to a row.
+fn sample() -> Page {
+    let p = Page {}
+    let line: u64 = 0
+    for row in ["①人が住む", "②食べ物を"] {
+        if line > 0 { p.text.push("\n") }
+        let x: f32 = 0.0
+        for ch in row.chars() {
+            let from = p.text.len()
+            p.text.push_scalar(ch)
+            p.cells.push(Cell { at: ui.Rect.new(x, line.to_f32() * 20.0, 10.0, 20.0), from, to: p.text.len(), line, link: if line == 1 && x == 10.0 { 7 } else { 0 } })
+            x += 10.0
+        }
+        p.blocks.push(Block { line, at: ui.Rect.new(-10.0, line.to_f32() * 20.0, 70.0, 20.0) })
+        line += 1
+    }
+    p
+}
+
+test "dragging picks the text between two points, in either direction" {
+    let p = sample()
+    assert p.gap_at(12.0, 5.0, false) == 1 && p.gap_at(18.0, 5.0, false) == 2
+    // Past the end of a row stays on that row.
+    assert p.gap_at(900.0, 5.0, false) == 5
+    let back = Pick { shown: 0, from: p.gap_at(29.0, 30.0, false), to: p.gap_at(11.0, 5.0, false) }
+    assert p.slice(back.low(), back.high()) == "人が住む\n②食べ"
+    assert p.strips(back.low(), back.high(), false).len() == 2
+    assert p.slice(3, 3) == "" && p.slice(0, 99) == ""
+    assert Page {}.gap_at(1.0, 1.0, false) == 0
+}
+
+test "double click finds a word and triple click a definition" {
+    let p = sample()
+    let words: Vec<u8> = []
+    words.push_str("たべもの\t食べ物\tたべもの\t5\n食べ物\t食べ物\tたべもの\t5\n")
+    for i in 6..9 {
+        let (from, to) = p.word_around(words, i)
+        assert p.slice(from, to) == "食べ物"
+    }
+    let phrase: Vec<u8> = []
+    phrase.push_str("人が住む\t人が住む\tひとがすむ\t1\n食べ物を\t食べ物を\tたべものを\t1\n")
+    let (e, f) = p.word_around(phrase, 6)
+    assert p.slice(e, f) == "食"
+    // Not in the list, so it settles for the kanji alone.
+    let (a, b) = p.word_around(words, 1)
+    assert p.slice(a, b) == "人"
+    let (c, d) = p.line_around(6)
+    assert p.slice(c, d) == "②食べ物を"
+}
+
+test "the mouse finds a definition and the reference inside it" {
+    let p = sample()
+    assert p.hover_at(3, 45.0, 25.0) == .Some(Hover { shown: 3, line: 1, link: 0, text: true })
+    assert p.hover_at(3, 55.0, 25.0) == .Some(Hover { shown: 3, line: 1, link: 0, text: false })
+    assert p.hover_at(3, 15.0, 25.0) == .Some(Hover { shown: 3, line: 1, link: 7, text: true })
+    assert p.hover_at(3, 15.0, 90.0) == .None
+}
+
+test "the search bar selects by character and slides with the caret" {
+    let p = line_page("a食べる", [0.0, 10.0, 30.0, 50.0, 70.0])
+    assert p.gap_at(24.0, 0.0, false) == 2 && p.byte_at(2) == 4 && p.byte_at(9) == p.text.len()
+    assert p.gap_at(-50.0, 0.0, false) == 0 && p.gap_at(500.0, 0.0, false) == 4
+    assert p.slide(p.text.len(), 200.0) == 0.0
+    assert p.slide(p.text.len(), 41.5) == 30.0 && p.slide(0, 41.5) == 0.0
+    assert line_page("", []).gap_at(5.0, 0.0, false) == 0
+}
+
+test "moving a dictionary shifts the ones it passes" {
+    for from in 0..5 {
+        for to in 0..5 {
+            let list: Vec<u64> = [0, 1, 2, 3, 4]
+            let one = list.remove(from)?
+            list.insert(to, one)?
+            for i in 0..5 { assert list[moved(i, from, to)] == i }
+        }
+    }
+}
