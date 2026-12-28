@@ -15,4 +15,9 @@ Get-ChildItem "$root\dist\Jibiki.old*.exe" | Remove-Item -ErrorAction SilentlyCo
 Copy-Item "$root\data\words.tsv", "$root\data\words-credit.txt" "$out\data"
 Copy-Item "$root\data\fonts\*" "$out\data\fonts"
 Copy-Item "$root\LICENSE" $out
+# Parts of Blood's own library end up inside the app, so its notices go along.
+$blood = Split-Path (Split-Path (Get-Command blood).Source)
+New-Item -ItemType Directory -Force "$out\licenses\blood" | Out-Null
+foreach ($f in 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'UNICODE-LICENSE.txt') { Copy-Item "$blood\$f" "$out\licenses\blood" }
 "{0:N1} MB in {1}" -f ((Get-ChildItem $out -Recurse -File | Measure-Object Length -Sum).Sum / 1MB), $out
+Compress-Archive $out "$root\dist\Jibiki-windows-x64.zip" -Force

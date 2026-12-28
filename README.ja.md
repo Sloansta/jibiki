@@ -54,9 +54,17 @@
 
 画像の中の辞書は、スクリーンショット用に作ったものです。「見本国語辞典」と「見本類語辞典」は短い見本で、「JMdict 和英辞典」は [JMdict](https://www.edrdg.org/wiki/index.php/JMdict-EDICT_Dictionary_Project)（EDRDG、CC BY-SA 4.0）から作りました。このリポジトリには含まれていません。
 
+## ダウンロード
+
+1. [最新のリリース](https://github.com/Sloansta/jibiki/releases/latest)から `Jibiki-windows-x64.zip` をダウンロードします。
+2. 右クリックして「すべて展開」を選び、`Jibiki` フォルダーを好きな場所に置きます。中のファイルは分けずに、同じフォルダーに入れておいてください。
+3. `Jibiki.exe` を開きます。
+
+署名のないアプリのため、初回に「WindowsによってPCが保護されました」と表示されることがあります。実行してよければ、「詳細情報」を押してから「実行」を選んでください。64ビット版のWindowsと、AVX2に対応したプロセッサ（2015年ごろ以降のほとんどのPC）が必要です。
+
 ## Windowsでのビルド
 
-完成版のダウンロードはまだないため、ご自身でビルドする必要があります。必要なものは次のとおりです。
+必要なものは次のとおりです。
 
 - Windows 11
 - [Blood](https://github.com/anomalyco/blood)（`PATH` を通しておくこと）。開発にはバージョン0.0.22を使いました。Bloodはまだ変化の速い言語なので、ほかのバージョンでは動かないことがあります。
@@ -71,7 +79,7 @@ cd jibiki
 powershell -ExecutionPolicy Bypass -File scripts/release.ps1
 ```
 
-`dist/Jibiki` フォルダーができます。好きな場所に置いて使えますが、`Jibiki.exe` と `data` は同じフォルダーに入れておいてください。
+好きな場所に置いて使える `dist/Jibiki` フォルダーと、そのzipファイルができます。
 
 テストは次のコマンドで実行します。
 

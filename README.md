@@ -54,9 +54,17 @@ Jibiki is for people who read Japanese books and keep a dictionary open next to 
 
 The dictionaries in these pictures were made for the screenshots. 見本国語辞典 and 見本類語辞典 are short samples, and JMdict 和英辞典 was built from [JMdict](https://www.edrdg.org/wiki/index.php/JMdict-EDICT_Dictionary_Project) (EDRDG, CC BY-SA 4.0). They are not part of this repository.
 
+## Download
+
+1. Get `Jibiki-windows-x64.zip` from the [latest release](https://github.com/Sloansta/jibiki/releases/latest).
+2. Right-click it, choose **Extract All**, and put the `Jibiki` folder anywhere you like. Keep the files in it together.
+3. Open `Jibiki.exe`.
+
+The app isn't signed, so Windows may show "Windows protected your PC" the first time. If you are happy to run it, choose **More info**, then **Run anyway**. It needs 64-bit Windows and a processor with AVX2, which most PCs since about 2015 have.
+
 ## Building on Windows
 
-There is no ready-made download yet, so you build Jibiki yourself. You need:
+You need:
 
 - Windows 11
 - [Blood](https://github.com/anomalyco/blood) on your `PATH`. Jibiki was built with version 0.0.22. Blood is still changing quickly, so other versions may not work.
@@ -71,7 +79,7 @@ cd jibiki
 powershell -ExecutionPolicy Bypass -File scripts/release.ps1
 ```
 
-This makes `dist/Jibiki`, a folder you can put anywhere. Keep `Jibiki.exe` and `data` together.
+This makes `dist/Jibiki`, a folder you can put anywhere, and a zip of it.
 
 To run the tests:
 

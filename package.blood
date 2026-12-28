@@ -11,6 +11,6 @@ Package {
         symbols: ["jibiki_*"]
         macos: Link { c_sources: ["native/helpers.c"] }
         linux: Link { c_sources: ["native/helpers.c"] }
-        windows: Link { c_sources: ["native/helpers.c"], libs: ["ole32", "winmm", "user32", "dwmapi", "uxtheme", "gdi32"] }
+        windows: Link { c_sources: ["native/helpers.c"], libs: ["ole32", "winmm", "user32", "dwmapi", "uxtheme", "gdi32", "libvcruntime"] }
     } }
 }
